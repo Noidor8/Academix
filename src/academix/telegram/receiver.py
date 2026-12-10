@@ -18,6 +18,7 @@ from threading import Event
 
 from .dispatch import dispatch_pending_updates
 from .inbox import RawTelegramUpdate, SqliteUpdateInbox, is_group_update
+from .worker import CollectorProcess
 
 
 LOGGER = logging.getLogger(__name__)
@@ -41,10 +42,14 @@ class TelegramBotApi:
             allowed_updates=ALLOWED_UPDATES,
         )
 
-    def get_chat_member(self, chat_id: int, user_id: int) -> dict[str, Any]:
-        return self._call("getChatMember", chat_id=chat_id, user_id=user_id)
+    def get_chat_member(
+        self, chat_id: int, user_id: int, *, request_timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        return self._call(
+            "getChatMember", chat_id=chat_id, user_id=user_id, request_timeout=request_timeout,
+        )
 
-    def _call(self, method: str, **params: Any) -> Any:
+    def _call(self, method: str, *, request_timeout: float = 40, **params: Any) -> Any:
         encoded = {
             key: json.dumps(value) if isinstance(value, (list, dict)) else value
             for key, value in params.items()
@@ -55,7 +60,7 @@ class TelegramBotApi:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=40) as response:
+            with urllib.request.urlopen(request, timeout=request_timeout) as response:
                 payload = json.load(response)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             raise TelegramApiError(
@@ -160,7 +165,11 @@ def _database():
 
 def _inbox(path):
     inbox = SqliteUpdateInbox(path)
-    inbox.open(rebuild_source_catalog=False)
+    try:
+        inbox.open(rebuild_source_catalog=False)
+    except BaseException:
+        inbox.close()
+        raise
     return inbox
 
 
@@ -182,6 +191,12 @@ def _collect(path, stop):
 
 
 async def run(bot, dispatcher):
+    """Let aiogram own polling offsets; persist group batches before returning them.
+
+    The inbox next_offset is a local capture checkpoint, not aiogram's restart
+    cursor or evidence of server acknowledgement. On restart, unconfirmed
+    updates may replay; the inbox deduplicates them by update_id.
+    """
     from aiogram.methods import GetUpdates
 
     path = Path(os.getenv("ACADEMIX_TELEGRAM_INBOX",
@@ -205,12 +220,33 @@ async def run(bot, dispatcher):
     with closing(SqliteUpdateInbox(path)) as inbox:
         inbox.open()
     dispatcher.message.filter(lambda message: message.chat.type == "private")
+    worker = CollectorProcess(path, float(os.getenv("ACADEMIX_TELEGRAM_COLLECTOR_STOP_TIMEOUT", "5")))
+    worker.start()
     bot.session.middleware.register(capture)
-    stop = Event()
-    collector = asyncio.create_task(asyncio.to_thread(_collect, path, stop))
+    collector = asyncio.create_task(worker.wait())
+    polling = asyncio.create_task(dispatcher.start_polling(
+        bot, allowed_updates=ALLOWED_UPDATES, close_bot_session=False,
+    ))
     try:
-        await dispatcher.start_polling(bot, allowed_updates=ALLOWED_UPDATES, close_bot_session=False)
+        done, _ = await asyncio.wait({polling, collector}, return_when=asyncio.FIRST_COMPLETED)
+        if collector in done:
+            await collector
+        await polling
     finally:
-        stop.set()
-        await collector
-        bot.session.middleware.unregister(capture)
+        try:
+            if not polling.done():
+                # Let aiogram stop its own polling tasks and run shutdown hooks.
+                await dispatcher.stop_polling()
+        finally:
+            try:
+                await worker.stop()
+            finally:
+                try:
+                    await asyncio.gather(polling, collector, return_exceptions=True)
+                finally:
+                    try:
+                        worker.close()
+                    finally:
+                        bot.session.middleware.unregister(capture)
+    # Also surface a collector failure that coincided with normal shutdown.
+    await collector

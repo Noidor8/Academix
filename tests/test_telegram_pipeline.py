@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from unittest.mock import Mock, patch
@@ -24,6 +25,7 @@ from academix.telegram.receiver import (
     TelegramBotApi,
     TelegramLongPollingReceiver,
 )
+from academix.db.storage import Storage
 
 
 def group_message(**overrides: Any) -> dict[str, Any]:
@@ -254,6 +256,63 @@ class DispatchTests(unittest.TestCase):
             dispatch_pending_updates(self.inbox, FailingStore())
 
         self.assertEqual(len(self.inbox.pending_updates()), 1)
+
+    def test_retry_after_database_commit_preserves_a_newer_edit(self) -> None:
+        database_path = Path(self.temp_dir.name) / "messages.sqlite3"
+        store = Storage(database_path)
+        # setUp already queued the original message (update 7). Include an older
+        # edit in the same batch so both stale forms must be safe to replay.
+        older_edit = RawTelegramUpdate(
+            update_id=8,
+            kind="edited_message",
+            payload={"update_id": 8, "edited_message": group_message(
+                text="Old deadline", edit_date=1792054800,
+            )},
+            received_at_utc="2026-10-16T11:00:00Z",
+        )
+        self.inbox.store_poll(
+            [older_edit], next_offset=9, succeeded_at_utc=older_edit.received_at_utc,
+        )
+
+        # Let the real DB commit, then fail ONLY the inbox acknowledgement.
+        with patch.object(store, "save_messages", wraps=store.save_messages) as save:
+            with patch.object(self.inbox, "mark_processed", side_effect=sqlite3.OperationalError(
+                "inbox acknowledgement unavailable",
+            )), self.assertRaisesRegex(sqlite3.OperationalError, "acknowledgement"):
+                dispatch_pending_updates(self.inbox, store)
+
+            committed = store.get_messages(chat_id=-100123, limit=None)
+            self.assertEqual(len(committed), 1)
+            self.assertEqual(committed[0]["text"], "Old deadline")
+            self.assertEqual([u.update_id for u in self.inbox.pending_updates()], [7, 8])
+            with closing(sqlite3.connect(Path(self.temp_dir.name) / "updates.sqlite3")) as connection:
+                self.assertEqual(connection.execute(
+                    "SELECT processed_at_utc FROM telegram_updates ORDER BY update_id"
+                ).fetchall(), [(None,), (None,)])
+
+            # A newer version is persisted before replaying the unacknowledged
+            # old batch (for example after restoring/reconciling the two DBs).
+            newest = normalize_update({"edited_message": group_message(
+                text="Latest deadline", edit_date=1792058400,
+            )}).to_record()
+            Storage(database_path).save_messages([newest])
+            with closing(sqlite3.connect(database_path)) as connection:
+                before_retry = connection.execute("SELECT * FROM messages").fetchall()
+
+            report = dispatch_pending_updates(self.inbox, store)
+
+            # This is a second DB save, not merely inbox duplicate suppression.
+            self.assertEqual(save.call_count, 2)
+            self.assertEqual(save.call_args_list[0], save.call_args_list[1])
+
+        self.assertEqual(report.received, 2)
+        self.assertEqual(report.saved.inserted, 0)
+        self.assertEqual(report.saved.updated, 0)
+        self.assertEqual(report.saved.skipped, 0)
+        self.assertEqual(self.inbox.pending_updates(), [])
+        self.assertEqual(store.get_messages(chat_id=-100123, limit=None), [newest])
+        with closing(sqlite3.connect(database_path)) as connection:
+            self.assertEqual(connection.execute("SELECT * FROM messages").fetchall(), before_retry)
 
     def test_private_update_is_not_saved_in_buffer(self) -> None:
         private = raw_update(8, group_message(chat={"id": 1234, "type": "private"}))
