@@ -1,25 +1,31 @@
+"""Defines the Telegram message and storage contracts."""
+
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+import dataclasses
+import datetime
 from typing import Any, Optional, Protocol
 
 
 def _utc(value: str, field_name: str) -> str:
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        raise ValueError(f"{field_name} must be an ISO 8601 timestamp") from None
+        raise ValueError(
+            f"{field_name} must be an ISO 8601 timestamp"
+        ) from None
 
-    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+    if parsed.tzinfo is None or parsed.utcoffset() != datetime.timedelta(0):
         raise ValueError(f"{field_name} must use UTC")
 
     return parsed.isoformat().replace("+00:00", "Z")
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class TelegramMessageV1:
+    """Represents a normalized Telegram group message."""
+
     chat_id: int
     chat_title: str
     message_id: int
@@ -33,7 +39,9 @@ class TelegramMessageV1:
     attachment_name: Optional[str]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.chat_id, int) or not isinstance(self.message_id, int):
+        if not isinstance(self.chat_id, int) or not isinstance(
+            self.message_id, int
+        ):
             raise TypeError("chat_id and message_id must be integers")
         if self.author_id is not None and not isinstance(self.author_id, str):
             raise TypeError("author_id must be a string or None")
@@ -46,6 +54,7 @@ class TelegramMessageV1:
             )
 
     def to_record(self) -> dict[str, Any]:
+        """Converts this message to a record accepted by the store."""
         return {
             "chat_id": self.chat_id,
             "chat_title": self.chat_title,
@@ -61,8 +70,10 @@ class TelegramMessageV1:
         }
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class SourceRegistrationV1:
+    """Describes a group and the first observed history boundary."""
+
     chat_id: int
     title: str
     available_from_utc: str
@@ -76,8 +87,10 @@ class SourceRegistrationV1:
         )
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class HistoryGapV1:
+    """Describes a UTC interval with potentially missing history."""
+
     chat_id: int
     from_utc: str
     to_utc: str
@@ -91,20 +104,30 @@ class HistoryGapV1:
             "detected_at_utc",
             _utc(self.detected_at_utc, "detected_at_utc"),
         )
-        parsed_from = datetime.fromisoformat(self.from_utc.replace("Z", "+00:00"))
-        parsed_to = datetime.fromisoformat(self.to_utc.replace("Z", "+00:00"))
+        parsed_from = datetime.datetime.fromisoformat(
+            self.from_utc.replace("Z", "+00:00")
+        )
+        parsed_to = datetime.datetime.fromisoformat(
+            self.to_utc.replace("Z", "+00:00")
+        )
         if parsed_from >= parsed_to:
-            raise ValueError("history gap must be a non-empty half-open interval")
+            raise ValueError(
+                "history gap must be a non-empty half-open interval"
+            )
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class SaveReport:
+    """Counts inserted, updated, and skipped messages."""
+
     inserted: int
     updated: int
     skipped: int
 
 
 class TelegramMessageStore(Protocol):
+    """Defines the synchronous legacy storage interface."""
+
     def save_messages(
         self, messages: Sequence[Mapping[str, Any]]
     ) -> SaveReport: ...
