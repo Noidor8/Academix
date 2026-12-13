@@ -13,7 +13,9 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 import academix.db as db
+from academix.db import models
 from academix.db.storage import Storage
+from academix.telegram import contracts
 from load_messages import main as load_json_main
 from tests.fake_data import generate
 
@@ -124,12 +126,87 @@ def test_fake_data_loads_without_errors(storage: Storage) -> None:
     assert len(storage.list_chats()) == 3
 
 
+def test_legacy_chat_title_comes_from_latest_message(storage: Storage) -> None:
+    """Uses the newest available message title for an unregistered chat."""
+    storage.save_messages([
+        make_message(chat_title="Язык программирования"),
+        make_message(message_id=2, chat_title="Алгоритмы",
+                     date="2026-10-15T13:45:00Z"),
+    ])
+    chat, = storage.list_chats()
+    assert chat["chat_title"] == "Алгоритмы"
+    assert chat["active"] is None
+    assert chat["available_from_utc"] is None
+
+
+def test_source_catalog_persists_renamed_inactive_chat(storage: Storage) -> None:
+    """Keeps registered metadata for chats even before any messages arrive."""
+    available_from = "2026-10-14T13:00:00Z"
+    storage.upsert_source(
+        contracts.SourceRegistrationV1(-1001, "Язык", available_from)
+    )
+    assert storage.list_chats()[0]["n_messages"] == 0
+    assert storage.list_chats()[0]["active"] is True
+    storage.upsert_source(
+        contracts.SourceRegistrationV1(-1001, "Алгоритмы", available_from)
+    )
+    assert storage.list_chats()[0]["chat_title"] == "Алгоритмы"
+    storage.upsert_source(
+        contracts.SourceRegistrationV1(
+            -1001, "Алгоритмы", available_from, active=False
+        )
+    )
+    storage.save_messages([make_message(chat_title="Язык")])
+    chat, = Storage(storage.path).list_chats()
+    assert chat["chat_title"] == "Алгоритмы"
+    assert chat["active"] is False
+    assert chat["available_from_utc"] == available_from
+    assert chat["n_messages"] == 1
+
+
+def test_user_preferences_survive_reopening(storage: Storage) -> None:
+    """Preserves separate settings and supports replacing a prior choice."""
+    first = models.UserPreferences((-1001, -1002), "deadlines")
+    second = models.UserPreferences((-1002,), "assignments")
+    assert storage.get_user_preferences(1) is None
+    storage.save_user_preferences(1, first)
+    storage.save_user_preferences(2, second)
+    reopened = Storage(storage.path)
+    assert reopened.get_user_preferences(1) == first
+    assert reopened.get_user_preferences(2) == second
+
+    empty_selection = models.UserPreferences((), "full")
+    reopened.save_user_preferences(1, empty_selection)
+    assert storage.get_user_preferences(1) == empty_selection
+    assert storage.get_user_preferences(2) == second
+
+
 def test_module_functions_use_env_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ACADEMIX_DB", str(tmp_path / "env.db"))
     db.save_messages([make_message()])
     assert len(db.get_messages()) == 1
     assert len(db.list_chats()) == 1
     assert (tmp_path / "env.db").exists()
+
+
+def test_d1_module_functions_share_configured_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writes and reads the D1 records through the public package API."""
+    monkeypatch.setenv("ACADEMIX_DB", str(tmp_path / "catalog.db"))
+    assert db.get_user_preferences(42) is None
+
+    source = contracts.SourceRegistrationV1(
+        -1001, "Алгоритмы", "2026-10-14T13:00:00Z"
+    )
+    db.upsert_source(source)
+    preferences = db.UserPreferences((-1001,), "deadlines")
+    db.save_user_preferences(42, preferences)
+
+    chat, = db.list_chats()
+    assert chat["chat_id"] == -1001
+    assert chat["chat_title"] == "Алгоритмы"
+    assert db.get_user_preferences(42) == preferences
 
 
 def test_init_db_creates_missing_parent_dirs(tmp_path: Path) -> None:
@@ -256,7 +333,16 @@ def test_two_storage_objects_share_one_file(tmp_path: Path) -> None:
 
 
 def test_public_api_is_exactly_the_contract() -> None:
-    assert set(db.__all__) == {"SaveReport", "save_messages", "get_messages", "list_chats"}
+    assert set(db.__all__) == {
+        "SaveReport",
+        "UserPreferences",
+        "get_messages",
+        "get_user_preferences",
+        "list_chats",
+        "save_messages",
+        "save_user_preferences",
+        "upsert_source",
+    }
 
 
 def test_fake_data_is_deterministic_and_valid() -> None:

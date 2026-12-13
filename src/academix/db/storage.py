@@ -1,5 +1,8 @@
+"""SQLite storage for Academix messages and course settings."""
+
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -8,15 +11,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from academix.db import models
+from academix.db import queries
+from academix.telegram import contracts
+
 from .models import SaveReport
 from .normalize import normalize_message, to_iso_utc
 from .queries import (
-    CHATS_SQL, FILTER_SQL, INSERT_SQL, ORDER_LIMIT_SQL, SCHEMA, SELECT_SQL, UPDATE_SQL)
+    FILTER_SQL, INSERT_SQL, ORDER_LIMIT_SQL, SCHEMA, SELECT_SQL, UPDATE_SQL)
 
 log = logging.getLogger(__name__)  # кривые данные сохранить в логи
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_DB_PATH = PROJECT_ROOT / ".local" / "academix.db" # .local/ в .gitignore проекта
+
+_SUMMARY_TYPES = frozenset(
+    {"assignments", "deadlines", "announcements", "full"}
+)
+
 
 class Storage:
     """Один файл SQLite; все обращения к базе проходят через этот класс."""
@@ -70,11 +82,58 @@ class Storage:
             return [dict(r) for r in conn.execute(SELECT_SQL + where + ORDER_LIMIT_SQL, params)]
 
     def list_chats(self) -> list[dict[str, Any]]:
-        """Чаты в базе: число сообщений, даты первого и последнего.
-        Функция помогает сопоставить текстовое название предмета и chat_id, который передается в get messages
+        """Returns the internal course catalog with message counts and dates.
+
+        For chats known only from messages, active and available_from_utc
+        are None. Callers must check access before showing a chat to a user.
         """
         with self._connect() as conn:
-            return [dict(r) for r in conn.execute(CHATS_SQL)]
+            chats = [dict(row) for row in conn.execute(queries.CHATS_SQL)]
+        for chat in chats:
+            if chat["active"] is not None:
+                chat["active"] = bool(chat["active"])
+        return chats
+
+    def upsert_source(self, source: contracts.SourceRegistrationV1) -> None:
+        """Stores the current source snapshot supplied by Telegram."""
+        with self._connect() as conn:
+            conn.execute(
+                queries.UPSERT_SOURCE_SQL,
+                (source.chat_id, source.title, source.available_from_utc,
+                 source.active),
+            )
+
+    def save_user_preferences(
+        self, user_id: int, preferences: models.UserPreferences
+    ) -> None:
+        """Atomically replaces a user's course selection and summary type.
+
+        Raises:
+            ValueError: The summary type is unsupported.
+        """
+        if preferences.summary_type not in _SUMMARY_TYPES:
+            raise ValueError(
+                f"Unknown summary type: {preferences.summary_type!r}"
+            )
+        chat_ids = list(dict.fromkeys(preferences.chat_ids))
+        with self._connect() as conn:
+            conn.execute(
+                queries.SAVE_PREFERENCES_SQL,
+                (user_id, json.dumps(chat_ids), preferences.summary_type),
+            )
+
+    def get_user_preferences(
+        self, user_id: int
+    ) -> models.UserPreferences | None:
+        """Returns the stored selection, or None before the first save."""
+        with self._connect() as conn:
+            row = conn.execute(queries.GET_PREFERENCES_SQL, (user_id,)).fetchone()
+        if row is None:
+            return None
+        return models.UserPreferences(
+            chat_ids=tuple(json.loads(row["chat_ids_json"])),
+            summary_type=row["summary_type"],
+        )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -108,3 +167,20 @@ list[dict[str, Any]]:
 
 def list_chats() -> list[dict[str, Any]]:
     return Storage().list_chats()
+
+
+def upsert_source(source: contracts.SourceRegistrationV1) -> None:
+    """Stores the current Telegram source snapshot in the configured DB."""
+    Storage().upsert_source(source)
+
+
+def save_user_preferences(
+    user_id: int, preferences: models.UserPreferences
+) -> None:
+    """Replaces the user's saved courses and summary type."""
+    Storage().save_user_preferences(user_id, preferences)
+
+
+def get_user_preferences(user_id: int) -> models.UserPreferences | None:
+    """Returns the user's stored preferences, or None before the first save."""
+    return Storage().get_user_preferences(user_id)

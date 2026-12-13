@@ -1,3 +1,5 @@
+"""SQLite schema and queries for the main Academix database."""
+
 from __future__ import annotations
 
 from .models import FIELDS, KEY_FIELDS
@@ -14,6 +16,17 @@ CREATE TABLE IF NOT EXISTS messages (
     raw_json TEXT, inserted_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id));
 CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages (chat_id, date);
+CREATE TABLE IF NOT EXISTS course_sources (
+    chat_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    available_from_utc TEXT NOT NULL,
+    active INTEGER NOT NULL CHECK (active IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id INTEGER PRIMARY KEY,
+    chat_ids_json TEXT NOT NULL,
+    summary_type TEXT NOT NULL
+);
 """
 
 INSERT_SQL = (f"INSERT OR IGNORE INTO messages ({', '.join(COLUMNS)}) "
@@ -36,9 +49,52 @@ FILTER_SQL = {
 
 ORDER_LIMIT_SQL = " ORDER BY date DESC, message_id DESC LIMIT ?"
 
-# какой chat_id у линейной алгебры не знаем, этот запрос поможет агенту понять id ТГ-чата нужной тематики
-# [{'chat_id': -1001000000003, 'chat_title': 'Дискра, 2 курс', 'n_messages': 27, ...}]
-CHATS_SQL = (
-    "SELECT chat_id, MAX(chat_title) AS chat_title, COUNT(*) AS n_messages, "
-    "MIN(date) AS first_date, MAX(date) AS last_date "
-    "FROM messages GROUP BY chat_id ORDER BY last_date DESC")
+CHATS_SQL = """
+WITH message_stats AS (
+    SELECT chat_id, COUNT(*) AS n_messages,
+           MIN(date) AS first_date, MAX(date) AS last_date
+    FROM messages GROUP BY chat_id
+),
+chat_ids AS (
+    SELECT chat_id FROM course_sources
+    UNION
+    SELECT chat_id FROM message_stats
+)
+SELECT chats.chat_id,
+       COALESCE(source.title, (
+           SELECT message.chat_title
+           FROM messages AS message
+           WHERE message.chat_id = chats.chat_id
+             AND NULLIF(TRIM(message.chat_title), '') IS NOT NULL
+           ORDER BY message.date DESC, message.message_id DESC
+           LIMIT 1
+       )) AS chat_title,
+       COALESCE(stats.n_messages, 0) AS n_messages,
+       stats.first_date, stats.last_date,
+       source.active, source.available_from_utc
+FROM chat_ids AS chats
+LEFT JOIN course_sources AS source USING (chat_id)
+LEFT JOIN message_stats AS stats USING (chat_id)
+ORDER BY stats.last_date DESC, chats.chat_id
+"""
+
+UPSERT_SOURCE_SQL = """
+INSERT INTO course_sources (chat_id, title, available_from_utc, active)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (chat_id) DO UPDATE SET
+    title = excluded.title,
+    available_from_utc = excluded.available_from_utc,
+    active = excluded.active
+"""
+
+SAVE_PREFERENCES_SQL = """
+INSERT INTO user_preferences (user_id, chat_ids_json, summary_type)
+VALUES (?, ?, ?)
+ON CONFLICT (user_id) DO UPDATE SET
+    chat_ids_json = excluded.chat_ids_json,
+    summary_type = excluded.summary_type
+"""
+
+GET_PREFERENCES_SQL = """
+SELECT chat_ids_json, summary_type FROM user_preferences WHERE user_id = ?
+"""

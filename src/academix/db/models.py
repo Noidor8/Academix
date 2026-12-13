@@ -1,3 +1,5 @@
+"""Records shared by the Academix SQLite storage operations."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -7,6 +9,14 @@ FIELDS = (
     "chat_id", "chat_title", "message_id", "date", "author_id", "author_name",
     "reply_to_message_id", "text", "is_pinned", "edit_date", "attachment_name")
 KEY_FIELDS = ("chat_id", "message_id")
+
+
+@dataclass(frozen=True)
+class UserPreferences:
+    """Stores a user's selected courses and default summary type."""
+
+    chat_ids: tuple[int, ...]
+    summary_type: str
 
 
 @dataclass
