@@ -435,7 +435,7 @@ def test_runtime_v1_delivers_metadata_and_publishes_snapshot(
 
 def test_v1_rejects_legacy_adapter_before_polling(tmp_path, monkeypatch):
     monkeypatch.setenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "v1")
-    monkeypatch.setenv("ACADEMIX_DB_MODULE", "academix.db")
+    monkeypatch.setattr(receiver, "_database", lambda: object())
     monkeypatch.setenv(
         "ACADEMIX_TELEGRAM_INBOX", str(tmp_path / "inbox.sqlite3")
     )
