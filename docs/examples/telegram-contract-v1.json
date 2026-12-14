@@ -1,0 +1,198 @@
+{
+  "contract_status": "proposed-for-review",
+  "schema_version": 1,
+  "events": [
+    {
+      "schema_version": 1,
+      "receiver_id": "telegram-main",
+      "stream_id": "00000000-0000-4000-8000-000000000001",
+      "event_seq": 1,
+      "telegram_update_id": 700,
+      "received_at_utc": "2026-12-09T08:00:02Z",
+      "messages": [],
+      "source_patch": {
+        "chat_id": -100123,
+        "title": "Линал",
+        "activity": {
+          "active": true,
+          "evidence": "membership",
+          "effective_at_utc": "2026-12-09T08:00:00Z"
+        },
+        "available_from_utc": "2026-12-09T08:00:02Z"
+      },
+      "history_gaps": []
+    },
+    {
+      "schema_version": 1,
+      "receiver_id": "telegram-main",
+      "stream_id": "00000000-0000-4000-8000-000000000001",
+      "event_seq": 2,
+      "telegram_update_id": 701,
+      "received_at_utc": "2026-12-09T08:01:01Z",
+      "messages": [
+        {
+          "chat_id": -100123,
+          "chat_title": "Алгебра",
+          "message_id": 41,
+          "date": "2026-12-09T08:01:00Z",
+          "author_id": "42",
+          "author_name": "Студент",
+          "reply_to_message_id": null,
+          "text": "Сдать упражнение 5 до пятницы",
+          "is_pinned": false,
+          "edit_date": null,
+          "attachment_name": null
+        }
+      ],
+      "source_patch": {
+        "chat_id": -100123,
+        "title": "Алгебра"
+      },
+      "history_gaps": []
+    },
+    {
+      "schema_version": 1,
+      "receiver_id": "telegram-main",
+      "stream_id": "00000000-0000-4000-8000-000000000001",
+      "event_seq": 3,
+      "telegram_update_id": 702,
+      "received_at_utc": "2026-12-09T08:02:01Z",
+      "messages": [],
+      "source_patch": {
+        "chat_id": -100123,
+        "activity": {
+          "active": false,
+          "evidence": "membership",
+          "effective_at_utc": "2026-12-09T08:02:00Z"
+        }
+      },
+      "history_gaps": [
+        {
+          "gap_id": "00000000-0000-4000-8000-000000000002",
+          "chat_id": -100123,
+          "from_utc": "2026-12-09T08:02:00Z",
+          "to_utc": null,
+          "detected_at_utc": "2026-12-09T08:02:01Z",
+          "reason": "bot_absent",
+          "certainty": "possible"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "receiver_id": "telegram-main",
+      "stream_id": "00000000-0000-4000-8000-000000000001",
+      "event_seq": 4,
+      "telegram_update_id": 703,
+      "received_at_utc": "2026-12-09T09:00:01Z",
+      "messages": [],
+      "source_patch": {
+        "chat_id": -100123,
+        "activity": {
+          "active": true,
+          "evidence": "membership",
+          "effective_at_utc": "2026-12-09T09:00:00Z"
+        },
+        "available_from_utc": "2026-12-09T09:00:01Z"
+      },
+      "history_gaps": [
+        {
+          "gap_id": "00000000-0000-4000-8000-000000000002",
+          "chat_id": -100123,
+          "from_utc": "2026-12-09T08:02:00Z",
+          "to_utc": "2026-12-09T09:00:00Z",
+          "detected_at_utc": "2026-12-09T08:02:01Z",
+          "reason": "bot_absent",
+          "certainty": "possible"
+        }
+      ]
+    }
+  ],
+  "delivery_order_event_seq": [
+    1,
+    2,
+    3,
+    2,
+    1,
+    4,
+    3
+  ],
+  "expected_outcomes": [
+    "accepted",
+    "accepted",
+    "accepted",
+    "duplicate",
+    "duplicate",
+    "accepted",
+    "duplicate"
+  ],
+  "expected_source": {
+    "chat_id": -100123,
+    "receiver_id": "telegram-main",
+    "stream_id": "00000000-0000-4000-8000-000000000001",
+    "title": "Алгебра",
+    "title_seq": 2,
+    "active": true,
+    "activity_evidence": "membership",
+    "activity_effective_at_utc": "2026-12-09T09:00:00Z",
+    "activity_seq": 4,
+    "available_from_utc": "2026-12-09T08:00:02Z",
+    "public_username": null,
+    "username_seq": null
+  },
+  "expected_gap": {
+    "gap_id": "00000000-0000-4000-8000-000000000002",
+    "chat_id": -100123,
+    "from_utc": "2026-12-09T08:02:00Z",
+    "to_utc": "2026-12-09T09:00:00Z",
+    "detected_at_utc": "2026-12-09T08:02:01Z",
+    "reason": "bot_absent",
+    "certainty": "possible"
+  },
+  "expected_message_count": 1,
+  "receiver_snapshot": {
+    "schema_version": 1,
+    "receiver_id": "telegram-main",
+    "stream_id": "00000000-0000-4000-8000-000000000001",
+    "snapshot_seq": 20,
+    "measured_at_utc": "2026-12-09T09:05:00Z",
+    "last_poll_succeeded_at_utc": "2026-12-09T09:05:00Z",
+    "last_transfer_succeeded_at_utc": "2026-12-09T09:00:02Z",
+    "pending_count": 0,
+    "oldest_pending_received_at_utc": null,
+    "quarantined_count": 0,
+    "last_error_code": null,
+    "error_since_utc": null,
+    "sources": [
+      {
+        "chat_id": -100123,
+        "pending_count": 0,
+        "oldest_pending_received_at_utc": null,
+        "quarantined_count": 0
+      }
+    ]
+  },
+  "coverage_request": {
+    "chat_id": -100123,
+    "from_utc": "2026-12-09T08:00:00Z",
+    "to_utc": "2026-12-09T09:05:00Z",
+    "as_of_utc": "2026-12-09T09:05:00Z"
+  },
+  "expected_coverage_assessment": {
+    "status": "incomplete",
+    "flags": [
+      "before_available_from",
+      "possible_gap"
+    ],
+    "effective_to_utc": "2026-12-09T09:05:00Z",
+    "data_observed_at_utc": "2026-12-09T09:05:00Z"
+  },
+  "message_reference": {
+    "chat_id": -100123,
+    "message_id": 41,
+    "chat_title": "Алгебра",
+    "public_username": null,
+    "url": null,
+    "display_id": "-100123:41"
+  }
+}

@@ -1,26 +1,37 @@
+"""Converts Telegram group updates to storage records."""
+
 from __future__ import annotations
 
+import datetime
 from typing import Any, Optional
 
-from .contracts import TelegramMessageV1
+from academix.telegram import contracts
 
 
 def _utc_from_unix(seconds: int) -> str:
-    from datetime import datetime, timezone
-
-    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+    return (
+        datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 def _attachment_name(message: dict[str, Any]) -> Optional[str]:
     for field in ("document", "audio", "video", "animation"):
         attachment = message.get(field)
-        if isinstance(attachment, dict) and isinstance(attachment.get("file_name"), str):
+        if isinstance(attachment, dict) and isinstance(
+            attachment.get("file_name"), str
+        ):
             return attachment["file_name"]
     return None
 
 
-def normalize_update(payload: dict[str, Any]) -> Optional[TelegramMessageV1]:
-    """Return a storage record for a group message update, or None for other updates."""
+def normalize_update(
+    payload: dict[str, Any],
+) -> Optional[contracts.TelegramMessageV1]:
+    """Return a storage record for a group message update, or None for other
+    updates.
+    """
 
     message = payload.get("message") or payload.get("edited_message")
     if not isinstance(message, dict):
@@ -45,7 +56,9 @@ def normalize_update(payload: dict[str, Any]) -> Optional[TelegramMessageV1]:
     sender_name = sender_chat.get("title")
     if not isinstance(sender_name, str):
         name_parts = [sender.get("first_name"), sender.get("last_name")]
-        sender_name = " ".join(part for part in name_parts if isinstance(part, str) and part)
+        sender_name = " ".join(
+            part for part in name_parts if isinstance(part, str) and part
+        )
     text = message.get("text")
     caption = message.get("caption")
     if isinstance(text, str):
@@ -57,9 +70,11 @@ def normalize_update(payload: dict[str, Any]) -> Optional[TelegramMessageV1]:
 
     replied_to = message.get("reply_to_message") or {}
     edited_at = message.get("edit_date")
-    return TelegramMessageV1(
+    return contracts.TelegramMessageV1(
         chat_id=int(chat["id"]),
-        chat_title=chat.get("title") if isinstance(chat.get("title"), str) else "",
+        chat_title=(
+            chat.get("title") if isinstance(chat.get("title"), str) else ""
+        ),
         message_id=int(message["message_id"]),
         date=_utc_from_unix(int(message["date"])),
         author_id=sender_id,
@@ -71,6 +86,10 @@ def normalize_update(payload: dict[str, Any]) -> Optional[TelegramMessageV1]:
         ),
         text=content,
         is_pinned=is_pinned,
-        edit_date=_utc_from_unix(int(edited_at)) if isinstance(edited_at, int) else None,
+        edit_date=(
+            _utc_from_unix(int(edited_at))
+            if isinstance(edited_at, int)
+            else None
+        ),
         attachment_name=_attachment_name(message),
     )

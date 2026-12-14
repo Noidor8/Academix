@@ -1,20 +1,23 @@
+"""Checks Telegram update delivery and group membership."""
+
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import datetime
 import getpass
 import json
+import pathlib
 import sys
 import time
+from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 
-
-DEFAULT_REPORT = Path(".scratch/telegram-mvp/ticket-01-probe-result.json")
+DEFAULT_REPORT = pathlib.Path(
+    ".scratch/telegram-mvp/ticket-01-probe-result.json"
+)
 ALLOWED_UPDATES = [
     "message",
     "edited_message",
@@ -48,17 +51,22 @@ class TelegramBotApi:
                 payload = json.load(response)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             raise TelegramApiError(
-                f"Telegram call {method!r} failed; check the token and network."
+                f"Telegram call {method!r} failed; "
+                "check the token and network."
             ) from None
 
         if not payload.get("ok"):
-            description = str(payload.get("description", "unknown Telegram error"))
-            raise TelegramApiError(f"Telegram call {method!r} failed: {description}")
+            description = str(
+                payload.get("description", "unknown Telegram error")
+            )
+            raise TelegramApiError(
+                f"Telegram call {method!r} failed: {description}"
+            )
 
         return payload.get("result")
 
 
-@dataclass
+@dataclasses.dataclass
 class Coverage:
     text: bool = False
     caption: bool = False
@@ -68,7 +76,7 @@ class Coverage:
     discussion_post: bool = False
 
 
-@dataclass
+@dataclasses.dataclass
 class MemberCheck:
     group: str
     user: str
@@ -77,7 +85,7 @@ class MemberCheck:
     error: str | None = None
 
 
-@dataclass
+@dataclasses.dataclass
 class ProbeReport:
     bot_username: str
     started_at_utc: str
@@ -85,14 +93,14 @@ class ProbeReport:
     can_join_groups: bool = False
     privacy_mode_disabled: bool = False
     webhook_configured: bool = False
-    coverage: Coverage = field(default_factory=Coverage)
+    coverage: Coverage = dataclasses.field(default_factory=Coverage)
     observed_group_count: int = 0
     observed_user_count: int = 0
-    member_checks: list[MemberCheck] = field(default_factory=list)
+    member_checks: list[MemberCheck] = dataclasses.field(default_factory=list)
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
 def update_kind(update: dict[str, Any]) -> str:
@@ -160,7 +168,9 @@ def check_memberships(
     for chat_id, group_alias in group_aliases.items():
         for user_id, user_alias in user_aliases.items():
             try:
-                member = api.call("getChatMember", chat_id=chat_id, user_id=user_id)
+                member = api.call(
+                    "getChatMember", chat_id=chat_id, user_id=user_id
+                )
                 checks.append(
                     MemberCheck(
                         group=group_alias,
@@ -176,7 +186,10 @@ def check_memberships(
                         user=user_alias,
                         status="unknown",
                         allowed=False,
-                        error="check failed; the bot may need administrator rights",
+                        error=(
+                            "check failed; the bot may need administrator "
+                            "rights"
+                        ),
                     )
                 )
 
@@ -226,10 +239,11 @@ def collect_updates(
     return group_ids, user_ids
 
 
-def save_report(report: ProbeReport, path: Path) -> None:
+def save_report(report: ProbeReport, path: pathlib.Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps(asdict(report), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(dataclasses.asdict(report), ensure_ascii=False, indent=2)
+        + "\n",
         encoding="utf-8",
     )
 
@@ -245,7 +259,9 @@ def print_instructions(duration_seconds: int) -> None:
     print("Message text, names, IDs and chat titles will not be printed.\n")
 
 
-def run_probe(token: str, duration_seconds: int, report_path: Path) -> ProbeReport:
+def run_probe(
+    token: str, duration_seconds: int, report_path: pathlib.Path
+) -> ProbeReport:
     api = TelegramBotApi(token)
     bot = api.call("getMe")
     webhook = api.call("getWebhookInfo")
@@ -263,10 +279,13 @@ def run_probe(token: str, duration_seconds: int, report_path: Path) -> ProbeRepo
 
     if report.webhook_configured:
         raise TelegramApiError(
-            "A webhook is configured. Remove it before running this polling probe."
+            "A webhook is configured. Remove it before running this polling "
+            "probe."
         )
     if not report.can_join_groups:
-        raise TelegramApiError("BotFather currently prevents this bot from joining groups.")
+        raise TelegramApiError(
+            "BotFather currently prevents this bot from joining groups."
+        )
     if not report.privacy_mode_disabled:
         raise TelegramApiError("Privacy mode is still enabled in BotFather.")
 
@@ -282,7 +301,10 @@ def run_probe(token: str, duration_seconds: int, report_path: Path) -> ProbeRepo
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Safely probe Telegram Bot API behavior for Telegram MVP ticket 01."
+        description=(
+            "Safely probe Telegram Bot API behavior for Telegram MVP ticket "
+            "01."
+        )
     )
     parser.add_argument(
         "--duration",
@@ -292,7 +314,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--report",
-        type=Path,
+        type=pathlib.Path,
         default=DEFAULT_REPORT,
         help=f"Sanitized JSON report path (default: {DEFAULT_REPORT}).",
     )
@@ -320,7 +342,7 @@ def main() -> int:
         token = ""
 
     print("\nCoverage:")
-    for key, value in asdict(report.coverage).items():
+    for key, value in dataclasses.asdict(report.coverage).items():
         print(f"  {key}: {value}")
     print(f"Observed group chats: {report.observed_group_count}")
     print(f"Observed user accounts: {report.observed_user_count}")

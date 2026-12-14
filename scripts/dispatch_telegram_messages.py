@@ -1,32 +1,35 @@
+"""Delivers buffered Telegram messages from the CLI."""
+
 from __future__ import annotations
 
 import argparse
 import importlib
 import logging
 import os
+import pathlib
 import sys
 import time
-from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 LOGGER = logging.getLogger(__name__)
 
-from academix.telegram.contracts import SaveReport  # noqa: E402
-from academix.telegram.dispatch import dispatch_pending_updates  # noqa: E402
-from academix.telegram.inbox import SqliteUpdateInbox  # noqa: E402
+from academix.telegram import contracts  # noqa: E402
+from academix.telegram import dispatch  # noqa: E402
+from academix.telegram import inbox as telegram_inbox  # noqa: E402
 
 
 class DatabaseFunctionStore:
     def __init__(self, save_messages: Any) -> None:
         self._save_messages = save_messages
 
-    def save_messages(self, messages: Sequence[Mapping[str, Any]]) -> SaveReport:
+    def save_messages(
+        self, messages: Sequence[Mapping[str, Any]]
+    ) -> contracts.SaveReport:
         result = self._save_messages(list(messages))
-        return SaveReport(
+        return contracts.SaveReport(
             inserted=int(result.inserted),
             updated=int(result.updated),
             skipped=int(result.skipped),
@@ -35,45 +38,66 @@ class DatabaseFunctionStore:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Normalize pending Telegram updates and send them to the DB batch function."
+        description=(
+            "Normalize pending Telegram updates and send them to the DB batch "
+            "function."
+        )
     )
     parser.add_argument(
         "--db-source",
-        type=Path,
-        help="Extra directory containing the DB package (for local branch testing).",
+        type=pathlib.Path,
+        help=(
+            "Extra directory containing the DB package (for local branch "
+            "testing)."
+        ),
     )
     parser.add_argument(
         "--db-module",
         default="academix.db",
-        help="Import path exposing save_messages(list_of_dicts), default: academix.db.",
+        help=(
+            "Import path exposing save_messages(list_of_dicts), default: "
+            "academix.db."
+        ),
     )
     parser.add_argument(
         "--database",
-        type=Path,
-        default=Path(
+        type=pathlib.Path,
+        default=pathlib.Path(
             os.environ.get(
                 "ACADEMIX_DB", str(PROJECT_ROOT / ".local" / "academix.db")
             )
         ),
-        help="SQLite database path; also passed to the DB component as ACADEMIX_DB.",
+        help=(
+            "SQLite database path; also passed to the DB component as "
+            "ACADEMIX_DB."
+        ),
     )
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument(
         "--inbox-database",
-        type=Path,
+        type=pathlib.Path,
         default=os.environ.get("ACADEMIX_TELEGRAM_INBOX"),
-        help="Separate buffer SQLite file; defaults to --database for compatibility.",
+        help=(
+            "Separate buffer SQLite file; defaults to --database for "
+            "compatibility."
+        ),
     )
     parser.add_argument(
         "--watch",
         action="store_true",
-        help="Keep checking the inbox and dispatching new updates until interrupted.",
+        help=(
+            "Keep checking the inbox and dispatching new updates until "
+            "interrupted."
+        ),
     )
     parser.add_argument(
         "--poll-interval",
         type=float,
         default=1.0,
-        help="Seconds to wait between inbox checks in --watch mode (default: 1).",
+        help=(
+            "Seconds to wait between inbox checks in --watch mode (default: "
+            "1)."
+        ),
     )
     return parser.parse_args()
 
@@ -112,26 +136,28 @@ def main() -> int:
     save_messages = getattr(module, "save_messages", None)
     if not callable(save_messages):
         print(
-            "Database module {!r} does not expose callable save_messages().".format(
-                args.db_module
-            ),
+            f"Database module {args.db_module!r} does not expose "
+            "callable save_messages().",
             file=sys.stderr,
         )
         return 2
-    inbox = SqliteUpdateInbox(args.inbox_database or args.database)
+    inbox = telegram_inbox.SqliteUpdateInbox(
+        args.inbox_database or args.database
+    )
     inbox.open()
     try:
         store = DatabaseFunctionStore(save_messages)
         while True:
             try:
-                report = dispatch_pending_updates(
+                report = dispatch.dispatch_pending_updates(
                     inbox,
                     store,
                     batch_size=args.batch_size,
                 )
                 if report.received or not args.watch:
                     print(
-                        "DispatchReport(received={}, normalized={}, ignored={}, "
+                        "DispatchReport(received={}, normalized={}, "
+                        "ignored={}, "
                         "inserted={}, updated={}, skipped={})".format(
                             report.received,
                             report.normalized,
@@ -152,7 +178,8 @@ def main() -> int:
                 if not args.watch:
                     raise
                 LOGGER.exception(
-                    "Dispatch failed; pending updates will be retried in %.1f seconds",
+                    "Dispatch failed; pending updates will be retried in %.1f "
+                    "seconds",
                     args.poll_interval,
                 )
                 time.sleep(args.poll_interval)
