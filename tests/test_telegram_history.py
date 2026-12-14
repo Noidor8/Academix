@@ -1,4 +1,4 @@
-"""Tests the Telegram journal and delivery."""
+"""Tests the Telegram journal, delivery, and coverage."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from academix import db as main_db
-from academix.telegram import delivery, health
+from academix.telegram import coverage, delivery, health
 from academix.telegram import inbox as telegram_inbox
 from academix.telegram import journal, receiver
 from tests import telegram_contract_store as endpoint
@@ -443,6 +443,119 @@ def test_v1_rejects_legacy_adapter_before_polling(tmp_path, monkeypatch):
     with pytest.raises(delivery.AdapterContractError, match="requires"):
         asyncio.run(receiver.run(None, None))
     assert not (tmp_path / "inbox.sqlite3").exists()
+
+
+def evidence():
+    return dict(
+        chat_id=-100123,
+        requested_from_utc=T0,
+        requested_to_utc=T1,
+        source=dict(
+            chat_id=-100123,
+            receiver_id="r",
+            stream_id="s",
+            active=True,
+            available_from_utc=T0,
+        ),
+        gaps=[],
+        receiver_snapshot=dict(
+            receiver_id="r",
+            stream_id="s",
+            measured_at_utc=T1,
+            last_poll_succeeded_at_utc=T1,
+            pending_count=0,
+            quarantined_count=0,
+            last_error_code=None,
+            sources=[
+                dict(
+                    chat_id=-100123,
+                    pending_count=0,
+                    oldest_pending_received_at_utc=None,
+                    quarantined_count=0,
+                )
+            ],
+        ),
+    )
+
+
+def test_empty_healthy_chat_and_historical_inactive_period_have_no_known_gaps():
+    value = evidence()
+    assert coverage.assess_coverage(value, T1)["status"] == "no_known_gaps"
+    value["source"]["active"] = False
+    result = coverage.assess_coverage(value, T1)
+    assert result["status"] == "no_known_gaps"
+    assert result["flags"] == ["source_inactive"]
+    assert result["data_observed_at_utc"] == T1
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "before_start",
+        "possible_gap",
+        "confirmed_gap",
+        "pending",
+        "other_chat_pending",
+        "unassigned_pending",
+        "stale",
+        "missing",
+        "future",
+        "unknown_queue",
+    ],
+)
+def test_coverage_flags_and_half_open_intervals(problem):
+    value = evidence()
+    expected = "unknown"
+    if problem == "before_start":
+        value["source"]["available_from_utc"] = T1
+        expected = "incomplete"
+    elif problem.endswith("gap"):
+        value["gaps"] = [
+            dict(
+                chat_id=-100123,
+                from_utc=T0,
+                to_utc=T1,
+                certainty=(
+                    "confirmed" if problem == "confirmed_gap" else "possible"
+                ),
+            )
+        ]
+        expected = "incomplete"
+    elif problem == "pending":
+        value["receiver_snapshot"]["pending_count"] = 1
+        value["receiver_snapshot"]["sources"][0].update(
+            pending_count=1, oldest_pending_received_at_utc=T0
+        )
+    elif problem == "other_chat_pending":
+        value["receiver_snapshot"]["pending_count"] = 1
+        value["receiver_snapshot"]["sources"].append(
+            dict(chat_id=-100456, pending_count=1, quarantined_count=0)
+        )
+        expected = "no_known_gaps"
+    elif problem == "unassigned_pending":
+        value["receiver_snapshot"]["pending_count"] = 1
+    elif problem == "stale":
+        value["receiver_snapshot"]["measured_at_utc"] = T0
+    elif problem == "missing":
+        value["receiver_snapshot"] = None
+    elif problem == "future":
+        value["requested_to_utc"] = T2
+    elif problem == "unknown_queue":
+        value["receiver_snapshot"]["sources"][0]["pending_count"] = None
+    result = coverage.assess_coverage(value, T1)
+    assert result["status"] == expected
+    if problem == "pending":
+        assert result["backlog_overdue"] is True
+    if problem.endswith("gap"):
+        value["gaps"][0]["from_utc"] = T1
+        value["gaps"][0]["to_utc"] = T2
+        assert coverage.assess_coverage(value, T1)["status"] == "no_known_gaps"
+
+
+@pytest.mark.parametrize("threshold", [0, -1, float("nan"), float("inf")])
+def test_invalid_coverage_thresholds(threshold):
+    with pytest.raises(ValueError):
+        coverage.CoveragePolicy(backlog_warn_after=threshold)
 
 
 def test_invalid_update_between_valid_events_does_not_block_delivery(
