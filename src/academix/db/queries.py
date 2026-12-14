@@ -8,7 +8,20 @@ COLUMNS = (*FIELDS, "raw_json", "inserted_at")  # полный список пр
 UPDATABLE = tuple(c for c in COLUMNS if c not in (
     *KEY_FIELDS, "inserted_at"))  # колонки для обновления, если сообщение изменено
 
-SCHEMA = """
+COURSE_SOURCES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS course_sources (
+    chat_id INTEGER PRIMARY KEY,
+    receiver_id TEXT, stream_id TEXT,
+    title TEXT, title_seq INTEGER,
+    active INTEGER CHECK (active IN (0, 1)),
+    activity_evidence TEXT NOT NULL DEFAULT 'unknown',
+    activity_effective_at_utc TEXT, activity_seq INTEGER,
+    available_from_utc TEXT,
+    public_username TEXT, username_seq INTEGER
+);
+"""
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS messages (
     chat_id INTEGER NOT NULL, chat_title TEXT, message_id INTEGER NOT NULL,
     date TEXT, author_id TEXT, author_name TEXT, reply_to_message_id INTEGER, text TEXT,
@@ -16,11 +29,23 @@ CREATE TABLE IF NOT EXISTS messages (
     raw_json TEXT, inserted_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id));
 CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages (chat_id, date);
-CREATE TABLE IF NOT EXISTS course_sources (
-    chat_id INTEGER PRIMARY KEY,
-    title TEXT NOT NULL,
-    available_from_utc TEXT NOT NULL,
-    active INTEGER NOT NULL CHECK (active IN (0, 1))
+{COURSE_SOURCES_SCHEMA}
+CREATE TABLE IF NOT EXISTS telegram_streams (
+    receiver_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telegram_retired_streams (
+    receiver_id TEXT, stream_id TEXT, PRIMARY KEY (receiver_id, stream_id)
+);
+CREATE TABLE IF NOT EXISTS telegram_receipts (
+    receiver_id TEXT, stream_id TEXT, event_seq INTEGER, digest TEXT NOT NULL,
+    PRIMARY KEY (receiver_id, stream_id, event_seq)
+);
+CREATE TABLE IF NOT EXISTS telegram_gaps (
+    receiver_id TEXT, gap_id TEXT, stream_id TEXT, event_seq INTEGER,
+    body TEXT NOT NULL, PRIMARY KEY (receiver_id, gap_id)
+);
+CREATE TABLE IF NOT EXISTS telegram_health (
+    receiver_id TEXT PRIMARY KEY, snapshot_seq INTEGER, body TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS user_preferences (
     user_id INTEGER PRIMARY KEY,
@@ -33,9 +58,14 @@ INSERT_SQL = (f"INSERT OR IGNORE INTO messages ({', '.join(COLUMNS)}) "
               f"VALUES ({', '.join(':' + c for c in COLUMNS)})")
 
 # чтобы старая запись в случае ошибки БД не перезатерла новую
-UPDATE_SQL = (f"UPDATE messages SET {', '.join(f'{c} = :{c}' for c in UPDATABLE)} "
-              "WHERE chat_id = :chat_id AND message_id = :message_id "
-              "AND (edit_date IS NULL OR :edit_date >= edit_date)")
+UPDATE_BY_KEY_SQL = (
+    f"UPDATE messages SET {', '.join(f'{c} = :{c}' for c in UPDATABLE)} "
+    "WHERE chat_id = :chat_id AND message_id = :message_id"
+)
+UPDATE_SQL = (
+    UPDATE_BY_KEY_SQL + " AND (edit_date IS NULL OR "
+    "RTRIM(:edit_date, 'Z') >= RTRIM(edit_date, 'Z'))"
+)
 
 SELECT_SQL = f"SELECT {', '.join(FIELDS)} FROM messages"
 
@@ -61,14 +91,14 @@ chat_ids AS (
     SELECT chat_id FROM message_stats
 )
 SELECT chats.chat_id,
-       COALESCE(source.title, (
+       CASE WHEN source.chat_id IS NULL THEN (
            SELECT message.chat_title
            FROM messages AS message
            WHERE message.chat_id = chats.chat_id
              AND NULLIF(TRIM(message.chat_title), '') IS NOT NULL
            ORDER BY message.date DESC, message.message_id DESC
            LIMIT 1
-       )) AS chat_title,
+       ) ELSE source.title END AS chat_title,
        COALESCE(stats.n_messages, 0) AS n_messages,
        stats.first_date, stats.last_date,
        source.active, source.available_from_utc
@@ -85,6 +115,7 @@ ON CONFLICT (chat_id) DO UPDATE SET
     title = excluded.title,
     available_from_utc = excluded.available_from_utc,
     active = excluded.active
+WHERE course_sources.receiver_id IS NULL
 """
 
 SAVE_PREFERENCES_SQL = """

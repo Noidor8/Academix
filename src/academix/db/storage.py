@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any, Iterable, Iterator
 
 from academix.db import models
 from academix.db import queries
+from academix.db import telegram_ingest
 from academix.telegram import contracts
 
 from .models import SaveReport
@@ -43,6 +45,69 @@ class Storage:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            columns = conn.execute("PRAGMA table_info(course_sources)")
+            if not any(row["name"] == "receiver_id" for row in columns):
+                conn.execute("ALTER TABLE course_sources RENAME TO old_course_sources")
+                conn.execute(queries.COURSE_SOURCES_SCHEMA)
+                conn.execute(
+                    "INSERT INTO course_sources "
+                    "(chat_id, title, available_from_utc, active) "
+                    "SELECT chat_id, title, available_from_utc, active "
+                    "FROM old_course_sources"
+                )
+                conn.execute("DROP TABLE old_course_sources")
+
+    @contextmanager
+    def _telegram_transaction(
+        self, *, write: bool = True
+    ) -> Iterator[sqlite3.Connection]:
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield conn
+        except sqlite3.Error:
+            raise telegram_ingest.TelegramIngestError(
+                "storage_unavailable"
+            ) from None
+
+    def apply_telegram_events(
+        self, events: Sequence[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        """Applies and acknowledges a Telegram delivery batch atomically."""
+        with self._telegram_transaction() as conn:
+            return telegram_ingest.apply_events(conn, events)
+
+    def switch_receiver_stream(
+        self, receiver_id: str, expected_stream_id: str, new_stream_id: str
+    ) -> None:
+        """Switches a receiver to a new inbox stream by explicit request."""
+        with self._telegram_transaction() as conn:
+            telegram_ingest.switch_stream(
+                conn, receiver_id, expected_stream_id, new_stream_id
+            )
+
+    def save_receiver_snapshot(self, snapshot: Mapping[str, Any]) -> None:
+        """Stores the latest health snapshot for the registered stream."""
+        with self._telegram_transaction() as conn:
+            telegram_ingest.save_snapshot(conn, snapshot)
+
+    def get_sources(self, chat_ids: Sequence[int]) -> list[dict[str, Any]]:
+        """Reads the requested known sources for internal consumers."""
+        with self._telegram_transaction(write=False) as conn:
+            sources = []
+            for chat_id in dict.fromkeys(chat_ids):
+                source = telegram_ingest.read_source(conn, chat_id)
+                if source is not None:
+                    sources.append(source)
+            return sources
+
+    def get_source_coverage(
+        self, chat_id: int, from_utc: str, to_utc: str
+    ) -> dict[str, Any]:
+        """Reads source metadata, overlapping gaps, and receiver health."""
+        with self._telegram_transaction(write=False) as conn:
+            return telegram_ingest.read_coverage(conn, chat_id, from_utc, to_utc)
 
     def save_messages(self, messages: Iterable[dict[str, Any]]) -> SaveReport:
         """Upsert по ключу (chat_id, message_id): новое вставляем, старое обновляем."""
@@ -184,3 +249,35 @@ def save_user_preferences(
 def get_user_preferences(user_id: int) -> models.UserPreferences | None:
     """Returns the user's stored preferences, or None before the first save."""
     return Storage().get_user_preferences(user_id)
+
+
+
+def apply_telegram_events(
+    events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Applies one Telegram delivery batch to the configured DB."""
+    return Storage().apply_telegram_events(events)
+
+
+def switch_receiver_stream(
+    receiver_id: str, expected_stream_id: str, new_stream_id: str
+) -> None:
+    """Explicitly switches the configured DB to the replacement stream."""
+    Storage().switch_receiver_stream(receiver_id, expected_stream_id, new_stream_id)
+
+
+def save_receiver_snapshot(snapshot: Mapping[str, Any]) -> None:
+    """Stores a receiver health snapshot in the configured DB."""
+    Storage().save_receiver_snapshot(snapshot)
+
+
+def get_sources(chat_ids: Sequence[int]) -> list[dict[str, Any]]:
+    """Reads requested known Telegram sources from the configured DB."""
+    return Storage().get_sources(chat_ids)
+
+
+def get_source_coverage(
+    chat_id: int, from_utc: str, to_utc: str
+) -> dict[str, Any]:
+    """Reads the coverage evidence for one chat and UTC period."""
+    return Storage().get_source_coverage(chat_id, from_utc, to_utc)

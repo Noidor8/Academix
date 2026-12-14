@@ -334,6 +334,12 @@ def test_two_storage_objects_share_one_file(tmp_path: Path) -> None:
 
 def test_public_api_is_exactly_the_contract() -> None:
     assert set(db.__all__) == {
+        "TelegramIngestError",
+        "apply_telegram_events",
+        "get_source_coverage",
+        "get_sources",
+        "save_receiver_snapshot",
+        "switch_receiver_stream",
         "SaveReport",
         "UserPreferences",
         "get_messages",
