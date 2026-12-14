@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import pathlib
+import sqlite3
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ from academix.telegram import inbox as telegram_inbox
 from academix.telegram import worker as telegram_worker
 
 LOGGER = logging.getLogger(__name__)
+_ERROR_LOG_INTERVAL = 60.0
 ALLOWED_UPDATES = [
     "message",
     "edited_message",
@@ -177,8 +179,9 @@ class TelegramLongPollingReceiver:
             except KeyboardInterrupt:
                 raise
             except Exception:
-                LOGGER.exception(
-                    "Polling failed; retrying in %.1f seconds", backoff_seconds
+                LOGGER.error(
+                    "Telegram receiver failed; retrying in %.1f seconds",
+                    backoff_seconds,
                 )
                 if stop_event is None:
                     time.sleep(backoff_seconds)
@@ -226,15 +229,45 @@ def _inbox(path):
     return inbox
 
 
-def _store_poll(path, updates, next_offset):
+def _store_poll(path, updates, next_offset, report_backlog=False):
     with contextlib.closing(_inbox(path)) as inbox:
         if next_offset is None:
             next_offset = inbox.get_state().next_offset
-        inbox.store_poll(
-            updates,
-            next_offset=next_offset,
-            succeeded_at_utc=utc_text(utc_now()),
-        )
+        now = utc_text(utc_now())
+        inbox.store_poll(updates, next_offset=next_offset, succeeded_at_utc=now)
+        if report_backlog:
+            with contextlib.suppress(sqlite3.Error, ValueError):
+                health = inbox.journal.health(
+                    now, legacy=_delivery_mode() == "legacy"
+                )
+                return health["pending_count"]
+        return None
+
+
+class _FailureLog:
+    """Limits repeated failure logs and announces successful recovery."""
+
+    def __init__(self) -> None:
+        self.code: str | None = None
+        self.since: str | None = None
+        self.last_log = 0.0
+
+    def failed(self, code: str, since: str | None = None) -> None:
+        now = time.monotonic()
+        if code != self.code or now - self.last_log >= _ERROR_LOG_INTERVAL:
+            LOGGER.warning("Telegram failure: %s", code)
+            self.last_log = now
+        if code != self.code:
+            self.since = since
+        self.code = code
+
+    def recovered(self, pending_count: int | None) -> None:
+        if self.code is not None:
+            LOGGER.warning(
+                "Telegram recovered: %s; pending=%s", self.code, pending_count
+            )
+            self.code = None
+            self.since = None
 
 
 def _collect(path, stop):
@@ -244,25 +277,36 @@ def _collect(path, stop):
         if mode == "v1":
             delivery.require_adapter(store)
         next_snapshot = 0.0
+        failure = _FailureLog()
         while not stop.is_set():
-            inbox.observe_outage(utc_text(utc_now()))
+            now = utc_text(utc_now())
+            stage = "inbox"
             try:
+                inbox.observe_outage(now)
+                stage = "delivery"
                 if mode == "v1":
                     delivery.deliver_events(inbox, store)
-                    if time.monotonic() >= next_snapshot:
-                        delivery.publish_snapshot(
-                            inbox, store, now=utc_text(utc_now())
-                        )
-                        next_snapshot = time.monotonic() + 5
                 else:
-                    report = dispatch.dispatch_pending_updates(inbox, store)
-                    if report.received:
-                        LOGGER.info("Сохранение сообщений: %s", report.saved)
+                    dispatch.dispatch_pending_updates(inbox, store)
+                if mode == "v1" and time.monotonic() >= next_snapshot:
+                    stage = "snapshot"
+                    delivery.publish_snapshot(
+                        inbox, store, now=utc_text(utc_now())
+                    )
+                    next_snapshot = time.monotonic() + 5
+                inbox.journal.clear_error()
+                if failure.code is not None:
+                    health = inbox.journal.health(now, legacy=mode == "legacy")
+                    failure.recovered(health["pending_count"])
             except Exception as error:
-                LOGGER.warning(
-                    "Ошибка сохранения (%s); updates остаются в буфере",
-                    type(error).__name__,
+                code = (
+                    "inbox_unavailable"
+                    if stage == "inbox" or isinstance(error, sqlite3.Error)
+                    else delivery.storage_error_code(error)
                 )
+                failure.failed(code, now)
+                with contextlib.suppress(sqlite3.Error):
+                    inbox.journal.error(code, failure.since or now)
             stop.wait(0.5)
 
 
@@ -282,23 +326,33 @@ async def run(bot, dispatcher):
     """
     from aiogram import methods
 
-    path = pathlib.Path(
-        os.getenv(
-            "ACADEMIX_TELEGRAM_INBOX",
-            str(
-                pathlib.Path(__file__).resolve().parents[3]
-                / ".local/telegram-inbox.sqlite3"
-            ),
-        )
-    )
+    path = telegram_inbox.default_path()
     if _delivery_mode() == "v1":
         delivery.require_adapter(_database())
-    if (await bot.get_webhook_info()).url:
+    try:
+        webhook = await bot.get_webhook_info()
+    except Exception:
+        raise TelegramApiError("Telegram webhook check failed") from None
+    if webhook.url:
         raise ValueError("Для polling нужно отключить webhook")
 
+    poll_failure = _FailureLog()
+
+    def record_poll_failure(code):
+        with contextlib.suppress(OSError, sqlite3.Error):
+            with contextlib.closing(_inbox(path)) as inbox:
+                inbox.journal.poll_error(code, utc_text(utc_now()))
+
     async def capture(make_request, client, method):
-        result = await make_request(client, method)
-        if isinstance(method, methods.GetUpdates):
+        if not isinstance(method, methods.GetUpdates):
+            return await make_request(client, method)
+        try:
+            result = await make_request(client, method)
+        except Exception:
+            poll_failure.failed("telegram_unavailable")
+            await asyncio.to_thread(record_poll_failure, "telegram_unavailable")
+            raise TelegramApiError("Telegram polling failed") from None
+        try:
             received_at = utc_text(utc_now())
             groups = []
             for update in result:
@@ -317,7 +371,15 @@ async def run(bot, dispatcher):
             next_offset = (
                 max(u.update_id for u in result) + 1 if result else None
             )
-            await asyncio.to_thread(_store_poll, path, groups, next_offset)
+            pending = await asyncio.to_thread(
+                _store_poll, path, groups, next_offset,
+                poll_failure.code is not None,
+            )
+        except Exception:
+            poll_failure.failed("inbox_unavailable")
+            await asyncio.to_thread(record_poll_failure, "inbox_unavailable")
+            raise TelegramApiError("Telegram inbox capture failed") from None
+        poll_failure.recovered(pending)
         return result
 
     with contextlib.closing(telegram_inbox.SqliteUpdateInbox(path)) as inbox:

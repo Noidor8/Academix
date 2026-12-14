@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 import copy
 import datetime
+import sqlite3
 from typing import Any
 
 from academix.telegram import inbox as telegram_inbox
@@ -35,26 +36,55 @@ def deliver_events(
 ) -> int:
     """Delivers one pending batch and returns its acknowledged size."""
     require_adapter(store)
-    try:
-        events = inbox.journal.pending(batch_size)
-    except Exception:
-        inbox.journal.error("invalid_event", now or _now())
-        raise
+    events = inbox.journal.pending(batch_size, now=now or _now())
     if not events:
         return 0
+    return _deliver_batch(inbox, store, events, now)
+
+
+def _deliver_batch(
+    inbox: telegram_inbox.SqliteUpdateInbox,
+    store: Any,
+    events: list[dict[str, Any]],
+    now: str | None,
+) -> int:
     try:
         report = store.apply_telegram_events(copy.deepcopy(events))
         _validate_receipts(events, report)
     except Exception as error:
-        code = (
-            "invalid_receipt"
-            if isinstance(error, AdapterContractError)
-            else "storage_unavailable"
-        )
-        inbox.journal.error(code, now or _now())
-        raise
+        code = storage_error_code(error)
+        if code != "invalid_event":
+            inbox.journal.error(code, now or _now())
+            if isinstance(error, sqlite3.Error):
+                # An adapter may fail opening its DB before it can wrap SQLite.
+                raise RuntimeError("Telegram storage is unavailable") from None
+            raise
+        # The adapter rolls an invalid batch back. Retry smaller batches in
+        # order to isolate the offending event without dropping its neighbors.
+        if len(events) == 1:
+            inbox.journal.quarantine(
+                events[0]["event_seq"], code, now or _now()
+            )
+            return 0
+        middle = len(events) // 2
+        return _deliver_batch(
+            inbox, store, events[:middle], now
+        ) + _deliver_batch(inbox, store, events[middle:], now)
     inbox.journal.acknowledge(events, now or _now())
     return len(events)
+
+
+def storage_error_code(error: Exception) -> str:
+    """Maps adapter failures to an allowlist of public diagnostic codes."""
+    if isinstance(error, AdapterContractError):
+        return "invalid_receipt"
+    code = getattr(error, "code", None)
+    if code in (
+        "invalid_event", "unsupported_schema", "stream_conflict",
+        "event_conflict",
+    ):
+        return code
+    return "storage_unavailable"
 
 
 def _now() -> str:
@@ -102,5 +132,8 @@ def publish_snapshot(
     """Stores and returns the receiver snapshot measured at now."""
     require_adapter(store)
     snapshot = inbox.journal.snapshot(now)
-    store.save_receiver_snapshot(snapshot)
+    try:
+        store.save_receiver_snapshot(snapshot)
+    except sqlite3.Error:
+        raise RuntimeError("Telegram storage is unavailable") from None
     return snapshot

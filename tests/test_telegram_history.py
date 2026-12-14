@@ -1,4 +1,4 @@
-"""Tests the Telegram journal, delivery, and coverage."""
+"""Tests the Telegram journal and delivery."""
 
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from academix.telegram import coverage, delivery
+from academix import db as main_db
+from academix.telegram import delivery, health
 from academix.telegram import inbox as telegram_inbox
 from academix.telegram import journal, receiver
 from tests import telegram_contract_store as endpoint
@@ -444,114 +445,182 @@ def test_v1_rejects_legacy_adapter_before_polling(tmp_path, monkeypatch):
     assert not (tmp_path / "inbox.sqlite3").exists()
 
 
-def evidence():
-    return dict(
-        chat_id=-100123,
-        requested_from_utc=T0,
-        requested_to_utc=T1,
-        source=dict(
-            chat_id=-100123,
-            receiver_id="r",
-            stream_id="s",
-            active=True,
-            available_from_utc=T0,
-        ),
-        gaps=[],
-        receiver_snapshot=dict(
-            receiver_id="r",
-            stream_id="s",
-            measured_at_utc=T1,
-            last_poll_succeeded_at_utc=T1,
-            pending_count=0,
-            quarantined_count=0,
-            last_error_code=None,
-            sources=[
-                dict(
-                    chat_id=-100123,
-                    pending_count=0,
-                    oldest_pending_received_at_utc=None,
-                    quarantined_count=0,
-                )
-            ],
-        ),
+def test_invalid_update_between_valid_events_does_not_block_delivery(
+    inbox, tmp_path, monkeypatch
+):
+    """Retains an invalid update while delivering its valid neighbors."""
+    monkeypatch.setenv(
+        "TEST_TELEGRAM_EVENT_DB", str(tmp_path / "remote.sqlite3")
     )
+    bad = raw(701)
+    bad.payload["message"]["date"] = "private text and token"
+    capture(inbox, raw(700, status="member"), bad, raw(702))
+    assert delivery.deliver_events(inbox, endpoint, now=T1) == 2
+    snapshot = inbox.journal.snapshot(T1)
+    assert snapshot["pending_count"] == 0
+    assert snapshot["quarantined_count"] == 1
 
 
-def test_empty_healthy_chat_and_historical_inactive_period_have_no_known_gaps():
-    value = evidence()
-    assert coverage.assess_coverage(value, T1)["status"] == "no_known_gaps"
-    value["source"]["active"] = False
-    result = coverage.assess_coverage(value, T1)
-    assert result["status"] == "no_known_gaps"
-    assert result["flags"] == ["source_inactive"]
-    assert result["data_observed_at_utc"] == T1
+def test_real_adapter_quarantines_only_rejected_event_and_keeps_body(
+    inbox, tmp_path, monkeypatch, capsys
+):
+    """Shows quarantine metadata and replays the same v1 envelope."""
+    monkeypatch.setenv("ACADEMIX_DB", str(tmp_path / "main.sqlite3"))
+    bad = raw(701, title="Private chat text")
+    bad.payload["message"]["chat"]["username"] = "invalid private text"
+    capture(inbox, raw(700, status="member"), bad, raw(702))
+    original = inbox.journal.pending()[1]
+    assert delivery.deliver_events(inbox, main_db, now=T1) == 2
+    assert [row["message_id"] for row in main_db.get_messages()] == [41]
+    snapshot = delivery.publish_snapshot(inbox, main_db, now=T1)
+    assert snapshot["quarantined_count"] == 1
+    assert snapshot["sources"][0]["quarantined_count"] == 1
+
+    path = tmp_path / "inbox.sqlite3"
+    args = ["health", "--inbox", str(path), "--mode", "v1"]
+    monkeypatch.setattr(sys, "argv", args + ["--quarantine"])
+    assert health.main() == 0
+    output = capsys.readouterr().out
+    observed = json.loads(output)
+    assert observed["snapshot_seq"] == snapshot["snapshot_seq"]
+    assert observed["pending_count"] == 0
+    isolated, = observed["quarantined"]
+    assert isolated["error_code"] == "invalid_event"
+    assert isolated["update_id"] == 701
+    assert "private text" not in output.lower()
+    assert "Homework" not in output
+
+    monkeypatch.setattr(
+        sys, "argv", args + ["--retry", str(isolated["event_seq"])]
+    )
+    assert health.main() == 0
+    assert inbox.journal.pending() == [original]
+    # The original failure is still present, so replay isolates it again.
+    assert delivery.deliver_events(inbox, main_db, now=T2) == 0
+    assert inbox.journal.snapshot(T2)["quarantined_count"] == 1
 
 
-@pytest.mark.parametrize(
-    "problem",
-    [
-        "before_start",
-        "possible_gap",
-        "confirmed_gap",
-        "pending",
-        "other_chat_pending",
-        "unassigned_pending",
-        "stale",
-        "missing",
-        "future",
-        "unknown_queue",
-    ],
-)
-def test_coverage_flags_and_half_open_intervals(problem):
-    value = evidence()
-    expected = "unknown"
-    if problem == "before_start":
-        value["source"]["available_from_utc"] = T1
-        expected = "incomplete"
-    elif problem.endswith("gap"):
-        value["gaps"] = [
-            dict(
-                chat_id=-100123,
-                from_utc=T0,
-                to_utc=T1,
-                certainty=(
-                    "confirmed" if problem == "confirmed_gap" else "possible"
-                ),
-            )
-        ]
-        expected = "incomplete"
-    elif problem == "pending":
-        value["receiver_snapshot"]["pending_count"] = 1
-        value["receiver_snapshot"]["sources"][0].update(
-            pending_count=1, oldest_pending_received_at_utc=T0
-        )
-    elif problem == "other_chat_pending":
-        value["receiver_snapshot"]["pending_count"] = 1
-        value["receiver_snapshot"]["sources"].append(
-            dict(chat_id=-100456, pending_count=1, quarantined_count=0)
-        )
-        expected = "no_known_gaps"
-    elif problem == "unassigned_pending":
-        value["receiver_snapshot"]["pending_count"] = 1
-    elif problem == "stale":
-        value["receiver_snapshot"]["measured_at_utc"] = T0
-    elif problem == "missing":
-        value["receiver_snapshot"] = None
-    elif problem == "future":
-        value["requested_to_utc"] = T2
-    elif problem == "unknown_queue":
-        value["receiver_snapshot"]["sources"][0]["pending_count"] = None
-    result = coverage.assess_coverage(value, T1)
-    assert result["status"] == expected
-    if problem == "pending":
-        assert result["backlog_overdue"] is True
-    if problem.endswith("gap"):
-        value["gaps"][0]["from_utc"] = T1
-        value["gaps"][0]["to_utc"] = T2
-        assert coverage.assess_coverage(value, T1)["status"] == "no_known_gaps"
+def test_health_preserves_unknown_for_missing_inbox(
+    tmp_path, monkeypatch, capsys
+):
+    """Reading a missing inbox reports unknown and never creates a file."""
+    path = tmp_path / "absent.sqlite3"
+    monkeypatch.setattr(sys, "argv", ["health", "--inbox", str(path)])
+    assert health.main() == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["last_error_code"] == "inbox_unavailable"
+    assert result["pending_count"] is None
+    assert result["poll_stale"] is None
+    assert not path.exists()
 
 
-@pytest.mark.parametrize("threshold", [0, -1, float("nan"), float("inf")])
-def test_invalid_coverage_thresholds(threshold):
-    with pytest.raises(ValueError):
-        coverage.CoveragePolicy(backlog_warn_after=threshold)
+def test_collector_throttles_storage_errors_and_logs_recovery(
+    inbox, tmp_path, monkeypatch, caplog, capsys
+):
+    """Keeps a failed batch pending and reports a safe recovery."""
+    capture(inbox, raw(700))
+    monkeypatch.setattr(receiver, "utc_now", lambda: journal.instant(T1))
+    monkeypatch.setenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "v1")
+    monkeypatch.setenv("ACADEMIX_DB", str(tmp_path / "main.sqlite3"))
+    monkeypatch.delenv("ACADEMIX_DB_SOURCE", raising=False)
+    monkeypatch.setenv("ACADEMIX_DB_MODULE", "academix.db")
+    apply_events = main_db.apply_telegram_events
+
+    class Stop:
+        attempts = 0
+
+        def is_set(self):
+            return self.attempts >= 3
+
+        def wait(self, _timeout):
+            self.attempts += 1
+            if self.attempts == 1:
+                result = inbox.journal.snapshot(T1)
+                assert result["pending_count"] == 1
+                assert result["last_transfer_succeeded_at_utc"] is None
+                assert result["last_error_code"] == "storage_unavailable"
+                assert result["quarantined_count"] == 0
+                monkeypatch.setattr(sys, "argv", [
+                    "health", "--mode", "v1", "--inbox",
+                    str(tmp_path / "inbox.sqlite3"),
+                ])
+                assert health.main() == 0
+                output = capsys.readouterr().out
+                assert json.loads(output)["last_error_code"] == (
+                    "storage_unavailable"
+                )
+                assert "token-secret" not in output
+                assert "chat-content" not in output
+
+    stop = Stop()
+
+    def apply(events):
+        if stop.attempts < 2:
+            raise OSError("chat-content and token-secret")
+        return apply_events(events)
+
+    monkeypatch.setattr(main_db, "apply_telegram_events", apply)
+    receiver._collect(tmp_path / "inbox.sqlite3", stop)
+    assert caplog.text.count("Telegram failure: storage_unavailable") == 1
+    assert "Telegram recovered: storage_unavailable; pending=0" in caplog.text
+    assert "token-secret" not in caplog.text
+    assert "chat-content" not in caplog.text
+    assert inbox.journal.snapshot(T2)["last_error_code"] is None
+
+
+def test_runtime_distinguishes_poll_and_inbox_failures(
+    tmp_path, monkeypatch, caplog
+):
+    """Sanitizes polling errors and clears them after a captured empty poll."""
+    path = tmp_path / "inbox.sqlite3"
+    monkeypatch.setenv("ACADEMIX_TELEGRAM_INBOX", str(path))
+    monkeypatch.setenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "v1")
+    monkeypatch.setenv("ACADEMIX_DB_MODULE", "academix.db")
+    monkeypatch.setenv("ACADEMIX_DB", str(tmp_path / "main.sqlite3"))
+    monkeypatch.delenv("ACADEMIX_DB_SOURCE", raising=False)
+    store_poll = receiver._store_poll
+    observed = []
+
+    def store(*args):
+        if observed == ["telegram_unavailable"]:
+            raise sqlite3.OperationalError("raw inbox-secret")
+        return store_poll(*args)
+
+    monkeypatch.setattr(receiver, "_store_poll", store)
+
+    async def scenario():
+        recovered = asyncio.Event()
+
+        class Session(test_telegram_runtime.OfflineTelegramSession):
+            calls = 0
+
+            async def get_updates(self, bot, method):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("raw polling-secret")
+                with contextlib.closing(sqlite3.connect(path)) as connection:
+                    value = journal.TelegramJournal(connection).health(T1)
+                observed.append(value["last_error_code"])
+                if self.calls >= 4:
+                    assert value["last_poll_succeeded_at_utc"] is not None
+                    recovered.set()
+                    await asyncio.Event().wait()
+                return []
+
+        bot = aiogram.Bot("123456:TEST_TOKEN", session=Session())
+        dispatcher = aiogram.Dispatcher()
+        task = asyncio.create_task(receiver.run(bot, dispatcher))
+        try:
+            await asyncio.wait_for(recovered.wait(), 15)
+        finally:
+            with contextlib.suppress(RuntimeError):
+                await dispatcher.stop_polling()
+            await asyncio.wait_for(task, 10)
+            await dispatcher.storage.close()
+            await bot.session.close()
+
+    asyncio.run(scenario())
+    assert observed == ["telegram_unavailable", "inbox_unavailable", None]
+    assert "Telegram recovered: inbox_unavailable; pending=0" in caplog.text
+    assert "polling-secret" not in caplog.text
+    assert "inbox-secret" not in caplog.text

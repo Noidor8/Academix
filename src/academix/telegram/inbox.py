@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import pathlib
 import sqlite3
 from typing import Any, Optional, Sequence
@@ -47,9 +48,19 @@ def is_group_update(payload: dict[str, Any]) -> bool:
         or payload.get("my_chat_member")
         or {}
     )
-    return isinstance(event, dict) and (event.get("chat") or {}).get(
-        "type"
-    ) in {"group", "supergroup"}
+    chat = event.get("chat") if isinstance(event, dict) else None
+    return isinstance(chat, dict) and chat.get("type") in (
+        "group", "supergroup"
+    )
+
+
+def default_path() -> pathlib.Path:
+    """Returns the inbox path shared by the runtime and diagnostics."""
+    return pathlib.Path(os.getenv(
+        "ACADEMIX_TELEGRAM_INBOX",
+        str(pathlib.Path(__file__).resolve().parents[3]
+            / ".local" / "telegram-inbox.sqlite3"),
+    ))
 
 
 class SqliteUpdateInbox:
@@ -145,6 +156,7 @@ class SqliteUpdateInbox:
         with connection:
             previous = self.get_state().last_success_utc
             self.journal.poll_succeeded(previous, succeeded_at_utc)
+            self.journal.clear_poll_error()
             connection.executemany(
                 """
                 INSERT OR IGNORE INTO telegram_updates
@@ -211,7 +223,7 @@ class SqliteUpdateInbox:
                 """
             SELECT update_id, kind, payload_json, received_at_utc
             FROM telegram_updates
-            WHERE processed_at_utc IS NULL
+            WHERE processed_at_utc IS NULL AND processing_error IS NULL
             ORDER BY update_id
             LIMIT ?
             """,
@@ -230,7 +242,8 @@ class SqliteUpdateInbox:
         ]
 
     def mark_processed(
-        self, update_ids: Sequence[int], processed_at_utc: str
+        self, update_ids: Sequence[int], processed_at_utc: str,
+        *, transferred: bool = False,
     ) -> None:
         """Marks the supplied updates as processed at the given time."""
         if not update_ids:
@@ -245,6 +258,12 @@ class SqliteUpdateInbox:
                 """,
                 [(processed_at_utc, update_id) for update_id in update_ids],
             )
+            if transferred:
+                connection.execute(
+                    "UPDATE telegram_delivery_identity SET last_transfer_utc=? "
+                    "WHERE singleton=1",
+                    (processed_at_utc,),
+                )
 
     def active_source(self, chat_id: int) -> Optional[SourceRecord]:
         """Returns the source if it is known and active."""
@@ -339,6 +358,8 @@ def _source_from_update(
         else None
     )
     status = member.get("status") if isinstance(member, dict) else "member"
+    if not isinstance(status, str):
+        return None
     active = status in {"creator", "administrator", "member"} or (
         status == "restricted" and member.get("is_member") is True
     )
