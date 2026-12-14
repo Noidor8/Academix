@@ -178,15 +178,6 @@
     "to_utc": "2026-12-09T09:05:00Z",
     "as_of_utc": "2026-12-09T09:05:00Z"
   },
-  "expected_coverage_assessment": {
-    "status": "incomplete",
-    "flags": [
-      "before_available_from",
-      "possible_gap"
-    ],
-    "effective_to_utc": "2026-12-09T09:05:00Z",
-    "data_observed_at_utc": "2026-12-09T09:05:00Z"
-  },
   "message_reference": {
     "chat_id": -100123,
     "message_id": 41,
