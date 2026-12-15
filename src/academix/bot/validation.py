@@ -9,6 +9,10 @@ PERIOD_HINT = (
     "Можно указать точное время: "
     "2026-10-14T09:00:00+03:00 .. 2026-10-15T18:00:00+03:00."
 )
+CUSTOM_PERIOD_HINT = (
+    "Отправьте две даты в формате ГГГГ-ММ-ДД .. ГГГГ-ММ-ДД. "
+    "Например, 2026-10-14 .. 2026-10-16 включает все три дня."
+)
 DATE_TOKEN = r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?"
 RANGE = re.compile(rf"(?<!\w)({DATE_TOKEN})\s*\.\.\s*({DATE_TOKEN})(?![\w:+-])")
 
@@ -69,7 +73,7 @@ def validate_request(request: dict) -> dict:
 
 def extract_period(text: str, zone: ZoneInfo, now: datetime | None = None) -> dict | None:
     """Распознаёт только явно поддерживаемые формы; остальное уточняет диалог."""
-    relative = re.findall(r"\b(сегодня|вчера)\b", text.lower())
+    relative = re.findall(r"\b(сегодня|вчера|последние 7 дней)\b", text.lower())
     ranges = list(RANGE.finditer(text))
     if len(relative) + len(ranges) > 1:
         raise ValueError("Укажите один период: сегодня, вчера или один диапазон.")
@@ -85,7 +89,8 @@ def extract_period(text: str, zone: ZoneInfo, now: datetime | None = None) -> di
         try:
             if relative[0] == "вчера":
                 day -= timedelta(days=1)
-            start = parse_boundary(day.isoformat(), zone)
+            first_day = day - timedelta(days=6) if relative[0] == "последние 7 дней" else day
+            start = parse_boundary(first_day.isoformat(), zone)
             end = parse_boundary((day + timedelta(days=1)).isoformat(), zone)
         except OverflowError:
             raise ValueError("Дата выходит за допустимый диапазон.") from None
@@ -97,3 +102,16 @@ def extract_period(text: str, zone: ZoneInfo, now: datetime | None = None) -> di
         "chat_id": "1", "period_start": start.isoformat(), "period_end": end.isoformat()
     })
     return {key: result[key] for key in ("period_start", "period_end")}
+
+
+def parse_custom_period(text: str, zone: ZoneInfo) -> dict:
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\s*\.\.\s*(\d{4}-\d{2}-\d{2})", text)
+    if not match:
+        raise ValueError(CUSTOM_PERIOD_HINT)
+    try:
+        start, end = (date.fromisoformat(value) for value in match.groups())
+        if start > end:
+            raise ValueError
+        return extract_period(f"{start} .. {end + timedelta(days=1)}", zone)
+    except (ValueError, OverflowError):
+        raise ValueError(f"Проверьте даты и их порядок. {CUSTOM_PERIOD_HINT}") from None

@@ -24,4 +24,5 @@ def _summarize(request: SummaryRequest) -> dict:
         model=settings.get("openrouter", "model", fallback="").strip(),
         timeout=45,
     )
-    return Summarizer(client).summarize(request).to_dict(include_authors=True)
+    result = Summarizer(client).summarize(request)
+    return {**result.to_dict(include_authors=True), "has_messages": result.has_messages}
