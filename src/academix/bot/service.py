@@ -2,6 +2,8 @@ import asyncio
 import logging
 import sqlite3
 
+from academix_agent import agent
+
 from . import integration
 from .errors import SummaryError
 from .validation import validate_request
@@ -11,10 +13,11 @@ logger = logging.getLogger(__name__)
 
 
 async def create_summary(request: dict, *, timeout: float = 60) -> dict:
-    request = validate_request(request)
+    validated = validate_request(request)
+    validated["summary_type"] = request.get("summary_type", "full")
     try:
         async with asyncio.timeout(timeout):
-            result = await integration.call_agent(request)
+            result = await integration.call_agent(validated)
             if result is None:
                 return {}
             if not isinstance(result, dict):
@@ -28,7 +31,7 @@ async def create_summary(request: dict, *, timeout: float = 60) -> dict:
         raise SummaryError("unavailable") from None
     except SummaryError:
         raise
-    except integration.AgentError as error:
+    except agent.AgentError as error:
         raise SummaryError(error.code) from None
     except Exception as error:
         logger.warning("Ошибка интеграции: %s", type(error).__name__)

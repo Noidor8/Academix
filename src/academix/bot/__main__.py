@@ -22,12 +22,11 @@ async def main() -> None:
     bot = Bot(token=config["token"], session=AiohttpSession(proxy=config.get("proxy"), timeout=40))
     dispatcher = Dispatcher(storage=MemoryStorage())
     db_path = Path(os.environ.get("ACADEMIX_DB", DEFAULT_DB_PATH))
-    queue = RequestQueue(db_path.with_suffix(".requests.sqlite3"))
+    queue = RequestQueue(db_path)
     dispatcher.include_router(build_router(config, queue))
     worker = None
     try:
         await queue.initialize()
-        await queue.recover()
         worker = asyncio.create_task(queue.run(bot, partial(generate_summary, zone=config["timezone"])))
         await run(bot, dispatcher)
     finally:

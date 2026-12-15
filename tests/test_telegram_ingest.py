@@ -125,6 +125,12 @@ def test_gap_and_health_keep_latest_version(tmp_path):
                   last_error_code=None, error_since_utc=None, sources=[])
     store.save_receiver_snapshot(health)
     store.save_receiver_snapshot(dict(health, snapshot_seq=1))
+    store = Storage(store.path)
+    replay = store.apply_telegram_events([closed, opened])
+    assert not replay["accepted_event_ids"]
+    assert len(replay["duplicate_event_ids"]) == 2
+    with pytest.raises(db.TelegramIngestError, match="stream_conflict"):
+        store.apply_telegram_events([event(1, NEXT_STREAM, title="Другой")])
     coverage = store.get_source_coverage(CHAT, EARLY, LATE)
     assert coverage["gaps"] == closed["history_gaps"]
     assert coverage["receiver_snapshot"] == health

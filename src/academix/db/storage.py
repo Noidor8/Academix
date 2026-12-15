@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from academix.db import models
+from academix.db import normalize
 from academix.db import queries
+from academix.db import requests
+from academix.db import summary_work
 from academix.db import telegram_ingest
 from academix.telegram import contracts
 
@@ -32,6 +35,18 @@ _SUMMARY_TYPES = frozenset(
 )
 
 
+def _messages_in_window(
+    conn: sqlite3.Connection, chat_id: int, start: datetime, end: datetime,
+    limit: int,
+) -> list[sqlite3.Row]:
+    return conn.execute(queries.MESSAGES_IN_WINDOW_SQL, (
+        chat_id,
+        normalize.to_iso_utc(start, timespec="microseconds"),
+        normalize.to_iso_utc(end, timespec="microseconds"),
+        limit,
+    )).fetchall()
+
+
 class Storage:
     """Один файл SQLite; все обращения к базе проходят через этот класс."""
 
@@ -39,16 +54,23 @@ class Storage:
         self.path = Path(
             path or os.environ.get("ACADEMIX_DB", DEFAULT_DB_PATH))
         self.init_db()
+        self.requests = requests.RequestStore(self._connect)
+        self.summary_work = summary_work.SummaryWorkStore(self._connect)
 
     def init_db(self) -> None:
-        """Создаёт файл и таблицы, если их нет"""
+        """Creates or upgrades the main SQLite schema in one transaction."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
-            conn.executescript(SCHEMA)
-            conn.execute("BEGIN IMMEDIATE")
+            # executescript can commit an existing transaction before running.
+            conn.executescript(
+                "BEGIN IMMEDIATE;\n" + SCHEMA + requests.SCHEMA
+                + summary_work.SCHEMA
+            )
             columns = conn.execute("PRAGMA table_info(course_sources)")
             if not any(row["name"] == "receiver_id" for row in columns):
-                conn.execute("ALTER TABLE course_sources RENAME TO old_course_sources")
+                conn.execute(
+                    "ALTER TABLE course_sources RENAME TO old_course_sources"
+                )
                 conn.execute(queries.COURSE_SOURCES_SCHEMA)
                 conn.execute(
                     "INSERT INTO course_sources "
@@ -146,6 +168,93 @@ class Storage:
             # сообщения берутся от новых к старым, вторичная сортировка для односекундных по id
             return [dict(r) for r in conn.execute(SELECT_SQL + where + ORDER_LIMIT_SQL, params)]
 
+    def get_messages_in_window(
+        self,
+        chat_ids: Sequence[int],
+        start_utc: str,
+        end_utc: str,
+        *,
+        limit_per_chat: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reads messages in [start_utc, end_utc) from authorized chats.
+
+        Args:
+            chat_ids: Chat IDs already authorized by the caller.
+            start_utc: Inclusive ISO timestamp with an explicit UTC offset.
+            end_utc: Exclusive ISO timestamp with an explicit UTC offset.
+            limit_per_chat: Maximum newest messages per chat, or no limit.
+
+        Returns:
+            Message dictionaries sorted by timestamp, message ID, and chat ID,
+            all descending. Rows without a readable timestamp are omitted.
+
+        Raises:
+            ValueError: A boundary is invalid or non-UTC, the window is
+                reversed, or the limit is negative.
+        """
+        if not chat_ids:
+            return []
+        start = datetime.fromisoformat(start_utc)
+        end = datetime.fromisoformat(end_utc)
+        if any(moment.utcoffset() != timezone.utc.utcoffset(moment)
+               for moment in (start, end)):
+            raise ValueError("Window boundaries must have a UTC offset")
+        if start > end:
+            raise ValueError("Window start must not follow its end")
+        if limit_per_chat is not None and limit_per_chat < 0:
+            raise ValueError("The per-chat limit must be non-negative")
+
+        limit = -1 if limit_per_chat is None else limit_per_chat
+        rows: list[sqlite3.Row] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            for chat_id in dict.fromkeys(chat_ids):
+                rows.extend(_messages_in_window(conn, chat_id, start, end, limit))
+        rows.sort(
+            key=lambda row: (row["utc_date"], row["message_id"], row["chat_id"]),
+            reverse=True,
+        )
+        return [{field: row[field] for field in models.FIELDS} for row in rows]
+
+    def read_summary_input(
+        self, chat_id: int, start: datetime, end: datetime, request_key: str,
+    ) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
+        """Reads the revision and a cache hit or its message snapshot.
+
+        The caller authorizes the chat and supplies an aware half-open period.
+        The request key must identify the period and summary configuration.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            revision = summary_work.current_revision(conn, chat_id)
+            cached = summary_work.read_cache(conn, chat_id, request_key, revision)
+            if cached is not None:
+                return revision, [], cached
+            rows = _messages_in_window(conn, chat_id, start, end, -1)
+        return revision, [
+            {field: row[field] for field in models.FIELDS} for row in rows
+        ], None
+
+    def publish_summary(
+        self, chat_id: int, request_key: str, revision: int,
+        result: Mapping[str, Any],
+    ) -> bool:
+        """Stores a summary if its input is current and has no cached result."""
+        encoded = json.dumps(dict(result), ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return summary_work.publish_cache(
+                conn, chat_id, request_key, revision, encoded,
+            )
+
+    def get_message(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
+        """Reads one message from an authorized chat, or None if absent."""
+        with self._connect() as conn:
+            row = conn.execute(
+                queries.MESSAGE_BY_KEY_SQL, (chat_id, message_id)
+            ).fetchone()
+        return None if row is None else dict(row)
+
     def list_chats(self) -> list[dict[str, Any]]:
         """Returns the internal course catalog with message counts and dates.
 
@@ -209,6 +318,9 @@ class Storage:
         # в кортеж с потери полей и их названий, а в единый словарь
         # для каждой найденной строки упаковывать в Row, который помнит имена колонок
         try:
+            conn.create_function(
+                "utc_sort_key", 1, normalize.utc_sort_key, deterministic=True
+            )
             yield conn #Всё, что до, вход в блок with, а все после – выход
             conn.commit()
         except sqlite3.Error:
@@ -228,6 +340,26 @@ def get_messages(chat_id: int | None = None, since: Any = None,
                  author_id: str | int | None = None, limit: int | None = 50) -> \
 list[dict[str, Any]]:
     return Storage().get_messages(chat_id, since, until, author_id, limit)
+
+
+def get_messages_in_window(
+    chat_ids: Sequence[int],
+    start_utc: str,
+    end_utc: str,
+    *,
+    limit_per_chat: int | None = None,
+) -> list[dict[str, Any]]:
+    """Reads a UTC window for authorized chats from the configured DB."""
+    if not chat_ids:
+        return []
+    return Storage().get_messages_in_window(
+        chat_ids, start_utc, end_utc, limit_per_chat=limit_per_chat
+    )
+
+
+def get_message(chat_id: int, message_id: int) -> dict[str, Any] | None:
+    """Reads one message by its chat and message IDs from the configured DB."""
+    return Storage().get_message(chat_id, message_id)
 
 
 def list_chats() -> list[dict[str, Any]]:

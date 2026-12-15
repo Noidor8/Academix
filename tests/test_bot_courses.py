@@ -1,8 +1,13 @@
+"""Tests course selection, summary delivery, and history warnings."""
+
 import asyncio
+from contextlib import closing
+import json
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 import sys
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -14,9 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from academix import db
 from academix.bot import handlers
+from academix.bot import integration
 from academix.bot.request_queue import RequestQueue
 from academix.bot.validation import extract_period, parse_custom_period
+from academix.db import telegram_ingest
 from academix.telegram.access import AccessDecision
+import academix_agent
 
 
 def test_course_selection_checks_access_and_saves_preferences(monkeypatch, tmp_path):
@@ -190,7 +198,10 @@ def test_queue_cancels_waiting_work_while_another_request_is_running(tmp_path):
     asyncio.run(scenario())
 
 
-def test_queue_resumes_delivery_after_restart_without_generating_again(tmp_path):
+@pytest.mark.parametrize("status", ["ready", "partial"])
+def test_queue_resumes_delivery_after_restart_without_generating_again(
+    tmp_path, status,
+):
     from aiogram.exceptions import TelegramNetworkError
 
     async def scenario():
@@ -201,26 +212,29 @@ def test_queue_resumes_delivery_after_restart_without_generating_again(tmp_path)
         bot.send_message.side_effect = [
             None, TelegramNetworkError(SendMessage(chat_id=1, text="часть 2"), "offline"),
         ]
-        generate = AsyncMock(return_value=("ready", [[None, "часть 1"], [None, "часть 2"]]))
+        chunks = [[None, "часть 1"], [None, "часть 2"]]
+        generate = AsyncMock(return_value=(status, chunks))
         await queue.submit(bot, "request", 1, 1, 1, {})
         assert await queue.process_next(bot, generate)
-        row = queue._query("SELECT * FROM summary_requests")
-        assert row["status"] == "ready"
-        assert row["delivery_status"] == "pending"
-        assert row["next_chunk"] == 1
-
-        # Advance beyond the recorded retry delay before starting the new worker.
-        queue._query("UPDATE summary_requests SET retry_at = 0")
+        with closing(sqlite3.connect(path)) as conn, conn:
+            row = conn.execute(
+                """SELECT status, delivery_status, next_chunk
+                FROM summary_requests""",
+            ).fetchone()
+            assert row == (status, "pending", 1)
+            conn.execute("UPDATE summary_requests SET delivery_retry_at = 0")
         restored = RequestQueue(path)
         await restored.initialize()
-        await restored.recover()
         bot.send_message.reset_mock(side_effect=True)
         assert await restored.process_next(bot, generate)
         generate.assert_awaited_once()
         bot.send_message.assert_awaited_once_with(chat_id=1, text="часть 2")
-        row = restored._query("SELECT * FROM summary_requests")
-        assert row["delivery_status"] == "sent"
-        assert row["result"] is None
+        with closing(sqlite3.connect(path)) as conn:
+            delivery_status, result = conn.execute(
+                "SELECT delivery_status, result FROM summary_requests",
+            ).fetchone()
+        assert delivery_status == "sent"
+        assert json.loads(result) == chunks
 
     asyncio.run(scenario())
 
@@ -311,6 +325,82 @@ def test_summary_history_uses_requested_utc_period_and_selected_course(monkeypat
     stale = history_notes(-1001, start, end, zone, now=now)
     assert "Свежесть истории неизвестна" in stale
     assert "в очереди" not in stale
+
+
+@pytest.mark.parametrize("coverage_unavailable", [False, True])
+def test_summary_shares_utc_window_with_coverage_on_real_db(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    coverage_unavailable: bool,
+) -> None:
+    """Uses the requested UTC window and keeps history notes on empty results."""
+    monkeypatch.setenv("ACADEMIX_DB", str(tmp_path / "main.db"))
+    chat_id = -1001
+    start = "2026-10-13T21:00:00.500000+00:00"
+    end = "2026-10-13T21:00:01.500000+00:00"
+    db.save_messages([
+        {"chat_id": chat_id, "message_id": message_id, "date": date_value,
+         "text": "Задание", "chat_title": "Алгебра"}
+        for message_id, date_value in enumerate((
+            "2026-10-13T21:00:00.499999Z", start, end,
+        ), start=1)
+    ])
+    original = telegram_ingest.read_coverage
+
+    def read(conn: sqlite3.Connection, chat: int, lower: str, upper: str):
+        assert (chat, lower, upper) == (chat_id, start, end)
+        if coverage_unavailable:
+            raise sqlite3.OperationalError("internal coverage error")
+        return original(conn, chat, lower, upper)
+
+    read_coverage = Mock(side_effect=read)
+    monkeypatch.setattr(telegram_ingest, "read_coverage", read_coverage)
+    if coverage_unavailable:
+        # An authorized course with no messages inside the window.
+        db.save_messages([
+            {"chat_id": chat_id, "message_id": 2, "date": end, "text": "Повтор"}
+        ])
+    client = Mock()
+    client.complete.return_value = json.dumps({
+        "overview": "Краткая сводка",
+        "homework": [],
+        "deadlines": [],
+        "key_points": [],
+        "uncertainties": [],
+    })
+
+    def run_agent(request: academix_agent.SummaryRequest) -> dict:
+        result = academix_agent.Summarizer(client).summarize(request)
+        return {**result.to_dict(), "has_messages": result.has_messages}
+
+    monkeypatch.setattr(integration, "_summarize", run_agent)
+    monkeypatch.setattr(
+        handlers.AsyncTelegramAccessChecker, "check",
+        AsyncMock(return_value=AccessDecision(True, "member")),
+    )
+    status, chunks = asyncio.run(handlers.generate_summary(Mock(), 42, {
+        "selected": [chat_id],
+        "summary_type": "full",
+        "period_start": "2026-10-14T00:00:00.500000+03:00",
+        "period_end": "2026-10-14T00:00:01.500000+03:00",
+        "user_request": "",
+    }))
+    assert status == "ready"
+    read_coverage.assert_called_once()
+    ((source, text, code),) = chunks
+    assert source == chat_id and code is None
+    if coverage_unavailable:
+        client.complete.assert_not_called()
+        assert "За указанный период сообщений нет" in text
+        assert "Не удалось проверить полноту и свежесть истории" in text
+        assert "internal coverage error" not in text
+    else:
+        client.complete.assert_called_once()
+        context = json.loads(client.complete.call_args.kwargs["user_prompt"])
+        assert context["period"] == {"start": start, "end": end}
+        assert [message["id"] for message in context["messages"]] == ["2"]
+        assert "Неизвестно, с какого времени доступна история" in text
+        assert "Свежесть истории неизвестна" in text
 
 
 def test_summary_distinguishes_empty_from_failure_by_course(monkeypatch):

@@ -1,19 +1,22 @@
-"""Persistent request and delivery state for the bot's single background worker."""
+"""Adapts the main SQLite request queue to the Telegram summary UI."""
 
 import asyncio
-import json
+from collections.abc import Awaitable, Callable, Mapping
 import logging
+from pathlib import Path
 import sqlite3
 import time
-from contextlib import closing
-from pathlib import Path
+from typing import Any, TypeAlias
 
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+import aiogram
+from aiogram import exceptions
+from aiogram import types
 
-from academix.telegram.access import AsyncTelegramAccessChecker
-
-from .errors import error_keyboard, error_text
+from academix.bot import errors
+from academix.bot import integration
+from academix.db import requests
+from academix.db import storage
+from academix.telegram import access
 
 
 logger = logging.getLogger(__name__)
@@ -28,145 +31,169 @@ STATUSES = {
 DELIVERY_RETRY_SECONDS = 30
 
 
+REQUEST_LIFETIME_SECONDS = 900
+GENERATION_TIMEOUT_SECONDS = 300
+GENERATION_LEASE_SECONDS = 360
+DELIVERY_LEASE_SECONDS = 120
+REQUEST_WORKERS = 4
+
+_Chunks: TypeAlias = list[list[int | str | None]]
+_Generate: TypeAlias = Callable[
+    [aiogram.Bot, int, dict[str, Any]],
+    Awaitable[tuple[requests.ResultStatus, _Chunks]],
+]
+
+
 class RequestQueue:
-    def __init__(self, path: Path):
+    """Publishes Telegram UI state and runs the existing summary worker."""
+
+    def __init__(self, path: Path) -> None:
         self.path = path
         self.wake = asyncio.Event()
         self.publish_lock = asyncio.Lock()
 
-    def _query(self, sql, params=()):
-        with closing(sqlite3.connect(self.path)) as conn, conn:
-            conn.row_factory = sqlite3.Row
-            return conn.execute(sql, params).fetchone()
+    async def initialize(self) -> None:
+        """Opens the main database and imports a stopped legacy queue."""
+        self._store = await asyncio.to_thread(self._open_store)
 
-    async def initialize(self):
-        await asyncio.to_thread(self.path.parent.mkdir, parents=True, exist_ok=True)
-        await asyncio.to_thread(self._query, """
-            CREATE TABLE IF NOT EXISTS summary_requests (
-                request_id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                panel_id INTEGER NOT NULL,
-                payload TEXT NOT NULL,
-                status TEXT NOT NULL,
-                delivery_status TEXT NOT NULL DEFAULT 'waiting',
-                result TEXT,
-                next_chunk INTEGER NOT NULL DEFAULT 0,
-                retry_at REAL NOT NULL DEFAULT 0
-            )
-        """)
-        await asyncio.to_thread(self._query, """
-            CREATE UNIQUE INDEX IF NOT EXISTS summary_requests_active_user
-            ON summary_requests (user_id) WHERE status IN ('queued', 'running')
-        """)
+    def _open_store(self) -> requests.RequestStore:
+        store = storage.Storage(self.path).requests
+        count = store.import_legacy(
+            self.path.with_suffix(".requests.sqlite3"),
+            lifetime_seconds=REQUEST_LIFETIME_SECONDS,
+            interrupted_text=errors.error_text("interrupted"),
+        )
+        if count:
+            logger.info("Перенесено запросов из старой очереди: %d", count)
+        return store
 
-    async def recover(self):
-        # The old process may already have called the provider. Ask for a new
-        # request instead of silently charging for the interrupted work twice.
-        await self._fail_running("interrupted")
-
-    async def _fail_running(self, code):
-        result = json.dumps([[None, error_text(code), code]])
-        await asyncio.to_thread(self._query, """
-            UPDATE summary_requests SET status = 'failed',
-                delivery_status = 'pending', result = ? WHERE status = 'running'
-        """, (result,))
-
-    async def submit(self, bot, request_id, user_id, chat_id, panel_id, payload):
+    async def submit(
+        self, bot: aiogram.Bot, request_id: str, user_id: int, chat_id: int,
+        panel_id: int, payload: Mapping[str, Any],
+    ) -> bool:
+        """Accepts a request and publishes its cancel button after commit."""
         async with self.publish_lock:
-            row = await asyncio.to_thread(self._query, """
-                INSERT INTO summary_requests
-                    (request_id, user_id, chat_id, panel_id, payload, status)
-                VALUES (?, ?, ?, ?, ?, 'queued')
-                ON CONFLICT DO NOTHING RETURNING *
-            """, (request_id, user_id, chat_id, panel_id, json.dumps(payload)))
-            if row is None:
+            outcome = await asyncio.to_thread(
+                self._store.submit, request_id, user_id, chat_id, panel_id,
+                payload, deadline_at=time.time() + REQUEST_LIFETIME_SECONDS,
+            )
+            if outcome != "accepted":
                 return False
             try:
-                keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="Отменить запрос", callback_data=f"u2:{request_id}")
-                ]])
-                await self._panel(bot, row, reply_markup=keyboard)
+                await self._panel(
+                    bot, "queued", chat_id, panel_id, _cancel_keyboard(request_id)
+                )
             finally:
                 self.wake.set()
             return True
 
-    async def active_status(self, user_id):
-        row = await asyncio.to_thread(self._query, """
-            SELECT status FROM summary_requests
-            WHERE user_id = ? AND status IN ('queued', 'running')
-        """, (user_id,))
-        return row["status"] if row else None
+    async def active_status(self, user_id: int) -> str | None:
+        """Reads the user's active request status."""
+        return await asyncio.to_thread(self._store.active_status, user_id)
 
-    async def recovery_payload(self, request_id, user_id):
-        row = await asyncio.to_thread(self._query, """
-            SELECT payload FROM summary_requests
-            WHERE request_id = ? AND user_id = ? AND status IN ('failed', 'partial')
-        """, (request_id, user_id))
-        return json.loads(row["payload"]) if row else None
+    async def recovery_payload(
+        self, request_id: str, user_id: int,
+    ) -> dict[str, Any] | None:
+        """Reads the owner's parameters for an explicit new request."""
+        return await asyncio.to_thread(
+            self._store.recovery_payload, request_id, user_id,
+        )
 
-    async def cancel(self, bot, user_id, request_id=None):
+    async def cancel(
+        self, bot: aiogram.Bot, user_id: int, request_id: str | None = None,
+    ) -> bool:
+        """Cancels only the owner's request before updating its panel."""
         async with self.publish_lock:
-            row = await asyncio.to_thread(self._query, """
-                UPDATE summary_requests SET status = 'cancelled',
-                    delivery_status = 'skipped', payload = '{}'
-                WHERE user_id = ? AND status = 'queued'
-                    AND (? IS NULL OR request_id = ?)
-                RETURNING *
-            """, (user_id, request_id, request_id))
-            if row:
-                await self._panel(bot, row)
-            return row is not None
+            row = await asyncio.to_thread(
+                self._store.cancel, user_id, request_id,
+            )
+            if row is None:
+                return False
+            await self._show_status(bot, row)
+            return True
 
-    async def _panel(self, bot, row, **kwargs):
+    async def _panel(
+        self, bot: aiogram.Bot, status: str, chat_id: int, panel_id: int,
+        keyboard: types.InlineKeyboardMarkup | None = None,
+    ) -> None:
         try:
             await bot.edit_message_text(
-                text=STATUSES[row["status"]], chat_id=row["chat_id"],
-                message_id=row["panel_id"], **kwargs,
+                text=STATUSES[status], chat_id=chat_id, message_id=panel_id,
+                reply_markup=keyboard,
             )
-        except TelegramAPIError:
+        except exceptions.TelegramAPIError:
             logger.info("Не удалось обновить статус запроса в Telegram")
 
-    async def process_next(self, bot, generate):
-        async with self.publish_lock:
-            row = await asyncio.to_thread(self._query, """
-                SELECT * FROM summary_requests
-                WHERE delivery_status = 'pending' AND retry_at <= ?
-                ORDER BY rowid LIMIT 1
-            """, (time.time(),))
-            if row is None:
-                row = await asyncio.to_thread(self._query, """
-                    UPDATE summary_requests SET status = 'running'
-                    WHERE rowid = (
-                        SELECT rowid FROM summary_requests
-                        WHERE status = 'queued' ORDER BY rowid LIMIT 1
-                    )
-                    RETURNING *
-                """)
-        if row is None:
-            return False
+    async def _show_status(
+        self, bot: aiogram.Bot, row: requests.RequestRow,
+    ) -> None:
+        keyboard = None
         if row["status"] == "running":
-            await self._panel(bot, row)
-            try:
-                status, chunks = await generate(bot, row["user_id"], json.loads(row["payload"]))
-            except sqlite3.Error:
-                status, chunks = "failed", [[None, error_text("database"), "database"]]
-            except Exception:
-                logger.warning("Ошибка подготовки сводки")
-                status, chunks = "failed", [[None, error_text("unknown"), "unknown"]]
-            row = await asyncio.to_thread(self._query, """
-                UPDATE summary_requests SET status = ?, result = ?,
-                    payload = CASE WHEN ? = 'ready' THEN '{}' ELSE payload END,
-                    delivery_status = 'pending'
-                WHERE request_id = ? RETURNING *
-            """, (status, json.dumps(chunks), status, row["request_id"]))
-        await self._panel(bot, row)
-        await self._deliver(bot, row)
-        return True
+            keyboard = _cancel_keyboard(row["request_id"])
+        await self._panel(
+            bot, row["status"], row["delivery_chat_id"], row["panel_id"],
+            keyboard,
+        )
 
-    async def _deliver(self, bot, row):
-        checker = AsyncTelegramAccessChecker(bot)
-        chunks = json.loads(row["result"])
+    async def process_next(self, bot: aiogram.Bot, generate: _Generate) -> bool:
+        """Processes one due delivery or claims one generation attempt."""
+        async with self.publish_lock:
+            delivery = await self._claim_delivery()
+            row = None
+            if delivery is None:
+                row = await asyncio.to_thread(
+                    self._store.claim, lease_seconds=GENERATION_LEASE_SECONDS,
+                )
+        if row is not None:
+            await self._generate(bot, generate, row)
+        if delivery is None:
+            # claim() can also publish timeout notices for expired requests.
+            delivery = await self._claim_delivery()
+        if delivery is not None:
+            await self._show_status(bot, delivery)
+            await self._deliver(bot, delivery)
+        return row is not None or delivery is not None
+
+    async def _generate(
+        self, bot: aiogram.Bot, generate: _Generate, row: requests.RequestRow,
+    ) -> None:
+        await self._show_status(bot, row)
+        remaining = row["lease_until"] - time.time()
+        if remaining <= 0:
+            return
+        try:
+            async with asyncio.timeout(
+                min(GENERATION_TIMEOUT_SECONDS, remaining),
+            ):
+                with integration.use_queue_claim(
+                    row["request_id"], row["claim_token"]
+                ):
+                    status, chunks = await generate(
+                        bot, row["user_id"], row["payload"],
+                    )
+        except TimeoutError:
+            status, chunks = "failed", _error_chunk("timeout")
+        except sqlite3.Error:
+            status, chunks = "failed", _error_chunk("database")
+        except Exception:
+            logger.warning("Ошибка подготовки сводки")
+            status, chunks = "failed", _error_chunk("unknown")
+        await asyncio.to_thread(
+            self._store.complete, row["request_id"], row["claim_token"],
+            status, chunks,
+        )
+
+    async def _claim_delivery(self) -> requests.RequestRow | None:
+        return await asyncio.to_thread(
+            self._store.claim_delivery, lease_seconds=DELIVERY_LEASE_SECONDS,
+        )
+
+    async def _deliver(
+        self, bot: aiogram.Bot, row: requests.RequestRow,
+    ) -> None:
+        checker = access.AsyncTelegramAccessChecker(bot)
+        request_id, token = row["request_id"], row["delivery_token"]
+        chunks = row["result"]
         try:
             for index in range(row["next_chunk"], len(chunks)):
                 chat_id, text, *codes = chunks[index]
@@ -178,48 +205,84 @@ class RequestQueue:
                         return
                     if not decision.allowed:
                         code = "access_changed"
-                        text = error_text(code)
-                options = {}
-                if "https://t.me/c/" in text:
-                    options["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
-                if code:
-                    request_id = row["request_id"] if row["status"] in {"failed", "partial"} else None
-                    options["reply_markup"] = error_keyboard(code, request_id)
-                await bot.send_message(chat_id=row["chat_id"], text=text, **options)
-                await asyncio.to_thread(self._query, """
-                    UPDATE summary_requests SET next_chunk = ?
-                    WHERE request_id = ?
-                """, (index + 1, row["request_id"]))
-        except TelegramRetryAfter as error:
-            await self._retry_delivery(row, max(DELIVERY_RETRY_SECONDS, error.retry_after))
+                        text = errors.error_text(code)
+                live = await asyncio.to_thread(
+                    self._store.renew_delivery, request_id, token,
+                    lease_seconds=DELIVERY_LEASE_SECONDS,
+                )
+                if not live:
+                    return
+                await self._send_chunk(bot, row, text, code)
+                saved = await asyncio.to_thread(
+                    self._store.record_chunk, request_id, token, index,
+                )
+                if not saved:
+                    return
+        except exceptions.TelegramRetryAfter as error:
+            await self._retry_delivery(
+                row, max(DELIVERY_RETRY_SECONDS, error.retry_after),
+            )
             return
-        except TelegramAPIError:
+        except exceptions.TelegramAPIError:
             await self._retry_delivery(row)
             return
-        await asyncio.to_thread(self._query, """
-            UPDATE summary_requests SET delivery_status = 'sent', result = NULL
-            WHERE request_id = ?
-        """, (row["request_id"],))
+        await asyncio.to_thread(self._store.finish_delivery, request_id, token)
 
-    async def _retry_delivery(self, row, delay=DELIVERY_RETRY_SECONDS):
-        await asyncio.to_thread(self._query, """
-            UPDATE summary_requests SET retry_at = ? WHERE request_id = ?
-        """, (time.time() + delay, row["request_id"]))
+    async def _send_chunk(
+        self, bot: aiogram.Bot, row: requests.RequestRow, text: str,
+        code: str | None,
+    ) -> None:
+        options = {}
+        if "https://t.me/c/" in text:
+            options["link_preview_options"] = types.LinkPreviewOptions(
+                is_disabled=True,
+            )
+        if code:
+            request_id = None
+            if row["status"] in {"failed", "partial"}:
+                request_id = row["request_id"]
+            options["reply_markup"] = errors.error_keyboard(code, request_id)
+        await bot.send_message(
+            chat_id=row["delivery_chat_id"], text=text, **options,
+        )
 
-    async def run(self, bot, generate):
-        database_failed = False
+    async def _retry_delivery(
+        self, row: requests.RequestRow, delay: float = DELIVERY_RETRY_SECONDS,
+    ) -> None:
+        await asyncio.to_thread(
+            self._store.finish_delivery, row["request_id"],
+            row["delivery_token"], retry_at=time.time() + delay,
+        )
+
+    async def run(self, bot: aiogram.Bot, generate: _Generate) -> None:
+        """Runs a bounded set of workers until the bot shuts down."""
+        async with asyncio.TaskGroup() as workers:
+            for _ in range(REQUEST_WORKERS):
+                workers.create_task(self._run_worker(bot, generate))
+
+    async def _run_worker(self, bot: aiogram.Bot, generate: _Generate) -> None:
         while True:
             self.wake.clear()
             try:
-                if database_failed:
-                    await self._fail_running("database")
-                    database_failed = False
                 if await self.process_next(bot, generate):
                     continue
             except sqlite3.Error:
                 logger.warning("Хранилище очереди временно недоступно")
-                database_failed = True
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=DELIVERY_RETRY_SECONDS)
+                await asyncio.wait_for(
+                    self.wake.wait(), timeout=DELIVERY_RETRY_SECONDS,
+                )
             except TimeoutError:
                 pass
+
+
+def _error_chunk(code: str) -> _Chunks:
+    return [[None, errors.error_text(code), code]]
+
+
+def _cancel_keyboard(request_id: str) -> types.InlineKeyboardMarkup:
+    return types.InlineKeyboardMarkup(inline_keyboard=[[
+        types.InlineKeyboardButton(
+            text="Отменить запрос", callback_data=f"u2:{request_id}",
+        ),
+    ]])

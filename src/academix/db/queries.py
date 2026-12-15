@@ -21,6 +21,48 @@ CREATE TABLE IF NOT EXISTS course_sources (
 );
 """
 
+_SUMMARY_INPUT_FIELDS = (
+    "date", "text", "author_id", "author_name", "reply_to_message_id",
+)
+
+_SUMMARY_INPUT_CHANGED = " OR ".join(
+    f"NEW.{field} IS NOT OLD.{field}" for field in _SUMMARY_INPUT_FIELDS
+)
+
+_SUMMARY_CACHE_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS summary_revisions (
+    chat_id INTEGER PRIMARY KEY,
+    revision INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS summary_cache (
+    chat_id INTEGER NOT NULL,
+    request_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY (chat_id, request_key)
+);
+CREATE TRIGGER IF NOT EXISTS summary_revision_after_insert
+AFTER INSERT ON messages
+BEGIN
+    INSERT INTO summary_revisions VALUES (NEW.chat_id, 1)
+    ON CONFLICT (chat_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS summary_revision_after_update
+AFTER UPDATE ON messages
+WHEN {_SUMMARY_INPUT_CHANGED}
+BEGIN
+    INSERT INTO summary_revisions VALUES (NEW.chat_id, 1)
+    ON CONFLICT (chat_id) DO UPDATE SET revision = revision + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS summary_revision_after_delete
+AFTER DELETE ON messages
+BEGIN
+    INSERT INTO summary_revisions VALUES (OLD.chat_id, 1)
+    ON CONFLICT (chat_id) DO UPDATE SET revision = revision + 1;
+END;
+"""
+
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS messages (
     chat_id INTEGER NOT NULL, chat_title TEXT, message_id INTEGER NOT NULL,
@@ -29,6 +71,7 @@ CREATE TABLE IF NOT EXISTS messages (
     raw_json TEXT, inserted_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id));
 CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages (chat_id, date);
+{_SUMMARY_CACHE_SCHEMA}
 {COURSE_SOURCES_SCHEMA}
 CREATE TABLE IF NOT EXISTS telegram_streams (
     receiver_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL
@@ -64,10 +107,20 @@ UPDATE_BY_KEY_SQL = (
 )
 UPDATE_SQL = (
     UPDATE_BY_KEY_SQL + " AND (edit_date IS NULL OR "
-    "RTRIM(:edit_date, 'Z') >= RTRIM(edit_date, 'Z'))"
+    "utc_sort_key(:edit_date) >= utc_sort_key(edit_date))"
 )
 
 SELECT_SQL = f"SELECT {', '.join(FIELDS)} FROM messages"
+
+MESSAGE_BY_KEY_SQL = SELECT_SQL + " WHERE chat_id = ? AND message_id = ?"
+
+MESSAGES_IN_WINDOW_SQL = f"""
+SELECT {', '.join(FIELDS)}, utc_sort_key(date) AS utc_date
+FROM messages
+WHERE chat_id = ? AND utc_date >= ? AND utc_date < ?
+ORDER BY utc_date DESC, message_id DESC
+LIMIT ?
+"""
 
 # Части запроса get_messages, условие подключается, только если фильтр задан.
 FILTER_SQL = {

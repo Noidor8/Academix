@@ -1,7 +1,9 @@
+"""Telegram handlers for selecting courses and delivering summaries."""
+
 import asyncio
+import datetime
 import logging
 import sqlite3
-from datetime import datetime
 from secrets import token_hex
 
 from aiogram import F, Router
@@ -62,10 +64,15 @@ async def available_courses(bot, user_id: int) -> tuple[dict[int, str], bool]:
 
 
 async def generate_summary(bot, user_id, data, *, zone=None):
-    start = datetime.fromisoformat(data["period_start"])
-    end = datetime.fromisoformat(data["period_end"])
+    start = datetime.datetime.fromisoformat(data["period_start"])
+    end = datetime.datetime.fromisoformat(data["period_end"])
     zone = zone or start.tzinfo
     period = format_period(start, end, zone)
+    start = start.astimezone(datetime.timezone.utc)
+    end = end.astimezone(datetime.timezone.utc)
+    request_data = {
+        **data, "period_start": start.isoformat(), "period_end": end.isoformat()
+    }
     checker = AsyncTelegramAccessChecker(bot)
     selected = data["selected"]
     titles = {
@@ -96,13 +103,16 @@ async def generate_summary(bot, user_id, data, *, zone=None):
                 code = "access_check_failed" if decision.reason == "membership_check_failed" else "access_changed"
                 chunks.append([None, error_text(code), code])
                 continue
-        request = {**data, "chat_id": str(chat_id)}
+        request = {**request_data, "chat_id": str(chat_id)}
         if section:
             focus = f"Тема сводки: {TYPES[kind][0].split(maxsplit=1)[1]}."
             request["user_request"] = f"{focus} {data['user_request']}".strip()[:4000]
         try:
             history = await asyncio.to_thread(history_notes, chat_id, start, end, zone)
-        except (sqlite3.Error, ValueError):
+        except (sqlite3.Error, ValueError, db.TelegramIngestError) as error:
+            if (isinstance(error, db.TelegramIngestError)
+                    and error.code != "storage_unavailable"):
+                raise
             history = "Не удалось проверить полноту и свежесть истории."
         code = None
         cached = ""
@@ -339,8 +349,12 @@ def build_router(config: dict, queue: RequestQueue) -> Router:
                 except ValueError:
                     period = None
                 if period and not data.get("period_start"):
-                    start_date = datetime.fromisoformat(period["period_start"]).astimezone(zone)
-                    end_date = datetime.fromisoformat(period["period_end"]).astimezone(zone)
+                    start_date = datetime.datetime.fromisoformat(
+                        period["period_start"]
+                    ).astimezone(zone)
+                    end_date = datetime.datetime.fromisoformat(
+                        period["period_end"]
+                    ).astimezone(zone)
                     label = f"{start_date:%d.%m.%Y %H:%M} — {end_date:%d.%m.%Y %H:%M}"
                     await state.update_data(**period, period_label=label)
                     await show_types(message, state, edit=True)

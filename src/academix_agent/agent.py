@@ -1,14 +1,26 @@
+"""Builds course summaries from SQLite messages or explicit fixtures."""
+
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from importlib.resources import files
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from academix.db import get_messages
+
+from academix import db
+from academix.db import normalize
+from academix.db import storage
+
+
+# Bump when the generated context or stored result format changes.
+_SUMMARY_CACHE_VERSION = 1
 
 
 class AgentError(RuntimeError):
@@ -38,6 +50,10 @@ class SummaryRequest:
     period_start: str
     period_end: str
     user_request: str = ""
+    summary_type: str = "full"
+    queue_claim: tuple[str, str] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -114,6 +130,7 @@ class OpenRouterClient:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.response_model: str | None = None
 
     @classmethod
     def from_env(cls) -> "OpenRouterClient":
@@ -125,13 +142,20 @@ class OpenRouterClient:
             ),
         )
 
-    def complete(self, *, system_prompt: str, user_prompt: str) -> str:
-        payload = {
+    def generation_options(self) -> dict[str, Any]:
+        """Returns the options that affect the generated summary."""
+        return {
             "model": self.model,
             "temperature": 0.2,
             "max_tokens": 4096,
             "provider": {"require_parameters": True},
             "response_format": {"type": "json_object"},
+        }
+
+    def complete(self, *, system_prompt: str, user_prompt: str) -> str:
+        self.response_model = None
+        payload = {
+            **self.generation_options(),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -184,6 +208,8 @@ class OpenRouterClient:
             raise AgentError("OpenRouter did not return a complete answer", code="invalid_response")
         if not isinstance(content, str) or not content.strip():
             raise AgentError("OpenRouter returned an empty or non-text response", code="invalid_response")
+        model = body.get("model")
+        self.response_model = model if isinstance(model, str) else None
         return content
 
 
@@ -233,27 +259,12 @@ class Summarizer:
             raise AgentError("user_request must be a string")
 
         if messages is None:
-            rows = get_messages(
-                chat_id=int(request.chat_id),
-                since=start.astimezone(timezone.utc),
-                until=end.astimezone(timezone.utc),
-                limit=None,
+            rows = db.get_messages_in_window(
+                [int(request.chat_id)],
+                start.astimezone(timezone.utc).isoformat(),
+                end.astimezone(timezone.utc).isoformat(),
             )
-            messages = []
-            # Сортировка ниже сохраняет порядок ID при одинаковом времени.
-            for row in sorted(rows, key=lambda item: item["message_id"]):
-                text = row.get("text")
-                if not isinstance(text, str) or not text.strip() or not row.get("date"):
-                    continue
-                # БД включает until; агент использует [start, end).
-                if not start <= _timestamp(row["date"]) < end:
-                    continue
-                messages.append(Message(
-                    id=str(row["message_id"]), timestamp=row["date"],
-                    author=str((row.get("author_name") or "").strip()
-                               or row.get("author_id") or "Неизвестный автор"),
-                    text=text,
-                ))
+            messages = _messages_from_rows(rows)
 
         ordered = []
         source_ids = set()
@@ -302,6 +313,137 @@ class Summarizer:
             message.id: message.author.strip() or "неизвестен"
             for _, message in ordered
         })
+
+
+def summarize_cached(
+    request: SummaryRequest, client: OpenRouterClient, store: storage.Storage,
+    *, system_prompt: str | None = None,
+) -> dict[str, Any]:
+    """Returns a summary for an authorized course using the current revision.
+
+    The caller checks Telegram membership before invoking this function and
+    before delivering the result. The client belongs to this request.
+    """
+    start = _timestamp(request.period_start).astimezone(timezone.utc)
+    end = _timestamp(request.period_end).astimezone(timezone.utc)
+    if start >= end:
+        raise AgentError("period_start must be earlier than period_end")
+    request = replace(
+        request, period_start=start.isoformat(), period_end=end.isoformat()
+    )
+    chat_id = int(request.chat_id)
+    summarizer = Summarizer(client, system_prompt)
+    request_parameters = asdict(request)
+    request_parameters.pop("queue_claim")
+    identity = {
+        "request": request_parameters,
+        "system_prompt": summarizer.system_prompt,
+        "generation_options": client.generation_options(),
+        "endpoint": client.base_url,
+        "version": _SUMMARY_CACHE_VERSION,
+    }
+    key = hashlib.sha256(
+        json.dumps(identity, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    if request.queue_claim is not None:
+        return _summarize_shared(request, client, summarizer, store, key)
+    revision, rows, cached = store.read_summary_input(chat_id, start, end, key)
+    if cached is not None:
+        return cached
+    payload = _summary_payload(summarizer, request, rows)
+    # A provider may resolve an alias or return a different model.
+    if client.response_model == client.model and payload["has_messages"]:
+        store.publish_summary(chat_id, key, revision, payload)
+    return payload
+
+
+def _summarize_shared(
+    request: SummaryRequest, client: OpenRouterClient, summarizer: Summarizer,
+    store: storage.Storage, key: str,
+) -> dict[str, Any]:
+    assert request.queue_claim is not None
+    request_id, claim_token = request.queue_claim
+    chat_id = int(request.chat_id)
+    start = _timestamp(request.period_start)
+    end = _timestamp(request.period_end)
+    lease_seconds = client.timeout + 5
+    stop_at = time.monotonic() + lease_seconds + 5
+    revision, rows, cached = store.read_summary_input(chat_id, start, end, key)
+    while time.monotonic() < stop_at:
+        if cached is not None:
+            return cached
+        decision = store.summary_work.join(
+            request_id, claim_token, chat_id, key, revision,
+            lease_seconds=lease_seconds,
+        )
+        if decision.state == "refresh":
+            revision, rows, cached = store.read_summary_input(
+                chat_id, start, end, key
+            )
+        elif decision.state == "owner":
+            assert decision.work_id is not None and decision.token is not None
+            _run_shared(
+                store, decision.work_id, decision.token, client, summarizer,
+                request, rows,
+            )
+        elif decision.state == "ready":
+            assert decision.result is not None
+            return decision.result
+        elif decision.state in {"failed", "inactive"}:
+            raise AgentError(
+                "Shared summary unavailable",
+                code=decision.error_code or "interrupted",
+            )
+        else:
+            time.sleep(0.2)
+    raise AgentError("Shared summary timed out", code="timeout")
+
+
+def _run_shared(
+    store: storage.Storage, work_id: int, token: str, client: OpenRouterClient,
+    summarizer: Summarizer, request: SummaryRequest, rows: list[dict[str, Any]],
+) -> None:
+    try:
+        payload = _summary_payload(summarizer, request, rows)
+    except AgentError as error:
+        store.summary_work.finish(work_id, token, error_code=error.code)
+        return
+    except Exception:
+        # Release waiters before the worker boundary logs the unexpected error.
+        store.summary_work.finish(work_id, token, error_code="unknown")
+        raise
+    store.summary_work.finish(
+        work_id, token, result=payload,
+        cacheable=(
+            client.response_model == client.model and payload["has_messages"]
+        ),
+    )
+
+
+def _summary_payload(
+    summarizer: Summarizer, request: SummaryRequest, rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    result = summarizer.summarize(request, _messages_from_rows(rows))
+    payload = result.to_dict(include_authors=True)
+    payload["has_messages"] = result.has_messages
+    return payload
+
+
+def _messages_from_rows(rows: Sequence[Mapping[str, Any]]) -> list[Message]:
+    messages = []
+    # The timestamp sort preserves message ID order for equal timestamps.
+    for row in sorted(rows, key=lambda item: item["message_id"]):
+        text = row.get("text")
+        timestamp = normalize.utc_sort_key(row["date"])
+        if not isinstance(text, str) or not text.strip() or timestamp is None:
+            continue
+        messages.append(Message(
+            id=str(row["message_id"]), timestamp=timestamp,
+            author=str((row.get("author_name") or "").strip()
+                       or row.get("author_id") or "Неизвестный автор"),
+            text=text,
+        ))
+    return messages
 
 
 def _timestamp(value: str) -> datetime:

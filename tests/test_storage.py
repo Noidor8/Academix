@@ -1,3 +1,5 @@
+"""Tests SQLite message storage and the course catalog."""
+
 from __future__ import annotations
 
 import json
@@ -18,6 +20,7 @@ from academix.db.storage import Storage
 from academix.telegram import contracts
 from load_messages import main as load_json_main
 from tests.fake_data import generate
+from tests.test_telegram_ingest import event
 
 
 
@@ -52,6 +55,91 @@ def test_round_trip_returns_the_same_dict(storage: Storage) -> None:
     message = make_message()
     assert storage.save_messages([message]).inserted == 1
     assert storage.get_messages() == [message]
+
+
+def test_window_uses_same_utc_boundaries_for_all_date_formats(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checks neighboring windows across legacy, v1, and old SQLite rows."""
+    monkeypatch.setenv("ACADEMIX_DB", str(storage.path))
+    start = "2026-10-14T13:45:00Z"
+    end = "2026-10-14T13:45:00.500000Z"
+    next_end = "2026-10-14T13:45:01Z"
+    storage.save_messages([
+        make_message(message_id=1, date="2026-10-14T13:44:59.999999Z"),
+        make_message(message_id=2, date=start),
+        make_message(message_id=3, date="2026-10-14T16:45:00.499999+03:00"),
+        make_message(message_id=4, date=end),
+    ])
+    envelope = event(1)
+    envelope.update(source_patch=None, messages=[
+        make_message(message_id=5, date="2026-10-14T13:45:00.5+00:00",
+                     is_pinned=False)
+    ])
+    storage.apply_telegram_events([envelope])
+    with storage._connect() as conn:
+        conn.execute(
+            "UPDATE messages SET date = ? WHERE message_id = 2",
+            ("2026-10-14 16:45:00+03:00",),
+        )
+
+    left = db.get_messages_in_window([-1001], start, end)
+    right = db.get_messages_in_window([-1001], end, next_end)
+    assert [row["message_id"] for row in left] == [3, 2]
+    assert [row["message_id"] for row in right] == [5, 4]
+    assert set(right[0]) == set(models.FIELDS)
+    assert db.get_messages_in_window([], start, end) == []
+    assert db.get_messages_in_window([-1001], end, end) == []
+
+
+def test_window_limits_each_chat_and_reads_its_own_parent(
+    storage: Storage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checks composite keys, a parent outside the window, and a missing one."""
+    monkeypatch.setenv("ACADEMIX_DB", str(storage.path))
+    parent_date = "2026-10-13T13:45:00Z"
+    storage.save_messages([
+        make_message(date=parent_date, text="Задание по линалу"),
+        make_message(chat_id=-2002, date=parent_date, text="Задание по ДМ"),
+        make_message(message_id=2, reply_to_message_id=1, text="Линал"),
+        make_message(chat_id=-2002, message_id=2, reply_to_message_id=1,
+                     text="ДМ"),
+        make_message(chat_id=-1001, message_id=3, reply_to_message_id=999),
+        make_message(chat_id=-3003, message_id=2),
+    ])
+    start, end = "2026-10-14T00:00:00Z", "2026-10-15T00:00:00Z"
+    chats = [-2002, -1001, -1001]
+    rows = storage.get_messages_in_window(chats, start, end)
+    assert [(row["chat_id"], row["message_id"]) for row in rows] == [
+        (-1001, 3), (-1001, 2), (-2002, 2),
+    ]
+    assert storage.get_messages_in_window(
+        chats, start, end, limit_per_chat=1
+    ) == [rows[0], rows[2]]
+    assert db.get_message(-1001, 999) is None
+    for row, expected in zip(rows[1:], ("Задание по линалу", "Задание по ДМ")):
+        parent = db.get_message(row["chat_id"], row["reply_to_message_id"])
+        assert parent is not None
+        assert parent["text"] == expected
+
+
+def test_window_keeps_fresh_edit_after_late_legacy_repeat(
+    storage: Storage,
+) -> None:
+    """Checks that comparing edit times ignores fractional UTC formatting."""
+    fresh = make_message(
+        text="ДЗ до понедельника", edit_date="2026-10-14T14:00:00.5+00:00",
+        is_pinned=False,
+    )
+    envelope = event(1)
+    envelope.update(source_patch=None, messages=[fresh])
+    storage.apply_telegram_events([envelope])
+    stale = make_message(edit_date="2026-10-14T14:00:00.499999Z")
+    assert storage.save_messages([stale]).updated == 0
+    rows = storage.get_messages_in_window(
+        [-1001], "2026-10-14T00:00:00Z", "2026-10-15T00:00:00Z"
+    )
+    assert [row["text"] for row in rows] == ["ДЗ до понедельника"]
 
 
 def test_duplicate_is_updated_not_stored_twice(storage: Storage) -> None:
@@ -342,7 +430,9 @@ def test_public_api_is_exactly_the_contract() -> None:
         "switch_receiver_stream",
         "SaveReport",
         "UserPreferences",
+        "get_message",
         "get_messages",
+        "get_messages_in_window",
         "get_user_preferences",
         "list_chats",
         "save_messages",

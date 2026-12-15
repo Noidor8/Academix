@@ -1,8 +1,10 @@
+"""Normalizes imported messages and their timestamps."""
+
 from __future__ import annotations
 
+import datetime
 import json
 import logging
-from datetime import datetime, timezone
 from typing import Any
 
 from .models import FIELDS, KEY_FIELDS
@@ -24,7 +26,7 @@ def normalize_message(message: dict[str, Any]) -> dict[str, Any] | None:
     row["is_pinned"] = int(bool(row["is_pinned"]))
     for f in ("date", "edit_date"):
         try:
-            row[f] = to_iso_utc(row[f])
+            row[f] = to_iso_utc(row[f], timespec="auto")
         except (ValueError, OverflowError, OSError):
             log.warning("Непонятная дата %r в поле %s записана как пустая", row[f], f)
             row[f] = None
@@ -32,15 +34,27 @@ def normalize_message(message: dict[str, Any]) -> dict[str, Any] | None:
     return row
 
 
-def to_iso_utc(value: Any) -> str | None:
-    """Unix-время, ISO-строка или datetime в '2026-10-14T13:45:00Z'; пусто в None."""
+def to_iso_utc(value: Any, *, timespec: str = "seconds") -> str | None:
+    """Converts a Unix timestamp, ISO string, or datetime to UTC text."""
     if value is None or value == "":
         return None
-    if isinstance(value, datetime):
+    if isinstance(value, datetime.datetime):
         moment = value
     elif isinstance(value, (int, float)) or str(value).isdigit():
-        moment = datetime.fromtimestamp(int(value), tz=timezone.utc)
+        moment = datetime.datetime.fromtimestamp(
+            float(value) if isinstance(value, float) else int(value),
+            tz=datetime.timezone.utc,
+        )
     else:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    moment = moment.replace(tzinfo=moment.tzinfo or timezone.utc)
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        moment = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    moment = moment.replace(tzinfo=moment.tzinfo or datetime.timezone.utc)
+    utc = moment.astimezone(datetime.timezone.utc)
+    return utc.isoformat(timespec=timespec).removesuffix("+00:00") + "Z"
+
+
+def utc_sort_key(value: str | None) -> str | None:
+    """Returns fixed-width UTC text for SQLite timestamp comparisons."""
+    try:
+        return to_iso_utc(value, timespec="microseconds")
+    except (ValueError, OverflowError, OSError):
+        return None
