@@ -14,6 +14,10 @@ from academix.db import get_messages
 class AgentError(RuntimeError):
     """A configuration, input, transport, or model response error."""
 
+    def __init__(self, message: str, *, code: str = "unknown"):
+        super().__init__(message)
+        self.code = code
+
 
 class LLMClient(Protocol):
     def complete(self, *, system_prompt: str, user_prompt: str) -> str:
@@ -73,9 +77,12 @@ class SummaryResult:
 
     author_names: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
+    has_messages: bool = field(default=True, repr=False, compare=False)
+
     def to_dict(self, *, include_authors: bool = False) -> dict[str, Any]:
         result = asdict(self)
         result.pop("author_names")
+        result.pop("has_messages")
         if include_authors:
             for section in ("homework", "deadlines", "key_points", "uncertainties"):
                 for item in result[section]:
@@ -98,9 +105,9 @@ class OpenRouterClient:
         timeout: float = 60,
     ) -> None:
         if not api_key.strip():
-            raise AgentError("OPENROUTER_API_KEY is not configured")
+            raise AgentError("OPENROUTER_API_KEY is not configured", code="configuration")
         if not model.strip():
-            raise AgentError("OPENROUTER_MODEL is not configured")
+            raise AgentError("OPENROUTER_MODEL is not configured", code="configuration")
         if timeout <= 0:
             raise AgentError("Timeout must be positive")
         self.api_key = api_key
@@ -144,26 +151,39 @@ class OpenRouterClient:
                 body = json.load(response)
         except HTTPError as error:
             details = _http_error_details(error, self.api_key)
-            raise AgentError(details) from error
+            if error.code == 429:
+                code = "rate_limit"
+            elif error.code in {408, 504}:
+                code = "timeout"
+            elif error.code == 413:
+                code = "context_too_large"
+            elif error.code in {401, 403}:
+                code = "configuration"
+            elif error.code >= 500:
+                code = "unavailable"
+            else:
+                code = "unknown"
+            raise AgentError(details, code=code) from error
         except URLError as error:
-            raise AgentError("OpenRouter connection failed or timed out") from error
+            code = "timeout" if isinstance(error.reason, TimeoutError) else "unavailable"
+            raise AgentError("OpenRouter connection failed or timed out", code=code) from error
         except TimeoutError as error:
-            raise AgentError("OpenRouter request timed out") from error
+            raise AgentError("OpenRouter request timed out", code="timeout") from error
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            raise AgentError("OpenRouter returned invalid JSON") from error
+            raise AgentError("OpenRouter returned invalid JSON", code="invalid_response") from error
         except OSError as error:
-            raise AgentError("OpenRouter connection failed") from error
+            raise AgentError("OpenRouter connection failed", code="unavailable") from error
 
         try:
             choice = body["choices"][0]
             content = choice["message"]["content"]
             finish_reason = choice["finish_reason"]
         except (KeyError, IndexError, TypeError) as error:
-            raise AgentError("OpenRouter response has an unexpected shape") from error
+            raise AgentError("OpenRouter response has an unexpected shape", code="invalid_response") from error
         if finish_reason != "stop":
-            raise AgentError("OpenRouter did not return a complete answer")
+            raise AgentError("OpenRouter did not return a complete answer", code="invalid_response")
         if not isinstance(content, str) or not content.strip():
-            raise AgentError("OpenRouter returned an empty or non-text response")
+            raise AgentError("OpenRouter returned an empty or non-text response", code="invalid_response")
         return content
 
 
@@ -258,6 +278,7 @@ class Summarizer:
                 deadlines=[],
                 key_points=[],
                 uncertainties=[],
+                has_messages=False,
             )
 
         context = {
@@ -271,7 +292,7 @@ class Summarizer:
         }
         user_prompt = json.dumps(context, ensure_ascii=False)
         if len(user_prompt) > 100_000:
-            raise AgentError("Context is too large; select a shorter period")
+            raise AgentError("Context is too large; select a shorter period", code="context_too_large")
         raw_result = self.client.complete(
             system_prompt=self.system_prompt,
             user_prompt=user_prompt,
@@ -299,14 +320,15 @@ def _parse_result(raw_result: str, source_ids: set[str]) -> SummaryResult:
     except json.JSONDecodeError as error:
         raise AgentError(
             "LLM returned invalid JSON "
-            f"(line {error.lineno}, column {error.colno}, char {error.pos}: {error.msg})"
+            f"(line {error.lineno}, column {error.colno}, char {error.pos}: {error.msg})",
+            code="invalid_response",
         ) from error
     if not isinstance(data, dict):
-        raise AgentError("LLM result must be a JSON object")
+        raise AgentError("LLM result must be a JSON object", code="invalid_response")
 
     fields = {"overview", "homework", "deadlines", "key_points", "uncertainties"}
     if set(data) != fields:
-        raise AgentError("LLM result has missing or unexpected fields")
+        raise AgentError("LLM result has missing or unexpected fields", code="invalid_response")
     overview = _string(data, "overview")
 
     return SummaryResult(
@@ -324,7 +346,7 @@ def _parse_result(raw_result: str, source_ids: set[str]) -> SummaryResult:
 def _list(data: dict[str, Any], field: str) -> list[Any]:
     value = data[field]
     if not isinstance(value, list):
-        raise AgentError(f"LLM result field '{field}' must be an array")
+        raise AgentError(f"LLM result field '{field}' must be an array", code="invalid_response")
     return value
 
 
@@ -365,23 +387,23 @@ def _parse_uncertainty(item: Any, source_ids: set[str]) -> Uncertainty:
 
 def _object(value: Any, name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
-        raise AgentError(f"LLM result contains an invalid {name}")
+        raise AgentError(f"LLM result contains an invalid {name}", code="invalid_response")
     return value
 
 
 def _string(item: dict[str, Any], field: str) -> str:
     value = item.get(field)
     if not isinstance(value, str) or not value.strip():
-        raise AgentError(f"LLM result field '{field}' must be a non-empty string")
+        raise AgentError(f"LLM result field '{field}' must be a non-empty string", code="invalid_response")
     return value
 
 
 def _optional_string(item: dict[str, Any], field: str) -> str | None:
     if field not in item:
-        raise AgentError(f"LLM result field '{field}' is required")
+        raise AgentError(f"LLM result field '{field}' is required", code="invalid_response")
     value = item[field]
     if value is not None and (not isinstance(value, str) or not value.strip()):
-        raise AgentError(f"LLM result field '{field}' must be a string or null")
+        raise AgentError(f"LLM result field '{field}' must be a string or null", code="invalid_response")
     return value
 
 
@@ -390,10 +412,10 @@ def _source_ids(item: dict[str, Any], source_ids: set[str]) -> list[str]:
     if not isinstance(value, list) or not value or not all(
         isinstance(item_id, str) for item_id in value
     ):
-        raise AgentError("source_message_ids must be a non-empty array of strings")
+        raise AgentError("source_message_ids must be a non-empty array of strings", code="invalid_sources")
     unknown = set(value) - source_ids
     if unknown:
-        raise AgentError(f"LLM result references unknown message IDs: {sorted(unknown)}")
+        raise AgentError(f"LLM result references unknown message IDs: {sorted(unknown)}", code="invalid_sources")
     return value
 
 
