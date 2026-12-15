@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from email import utils as email_utils
 from importlib.resources import files
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
@@ -20,15 +22,25 @@ from academix.db import storage
 
 
 # Bump when the generated context or stored result format changes.
-_SUMMARY_CACHE_VERSION = 1
+_SUMMARY_CACHE_VERSION = 2
+_MAX_CONTEXT_CHARS = 100_000
+MAX_CONTEXT_MESSAGES = 1_000
+_SUMMARY_TYPES = frozenset({
+    "full", "assignments", "deadlines", "announcements",
+})
+TEMPORARY_ERRORS = frozenset({"timeout", "unavailable", "rate_limit"})
 
 
 class AgentError(RuntimeError):
     """A configuration, input, transport, or model response error."""
 
-    def __init__(self, message: str, *, code: str = "unknown"):
+    def __init__(
+        self, message: str, *, code: str = "unknown",
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.retry_after = retry_after
 
 
 class LLMClient(Protocol):
@@ -42,6 +54,8 @@ class Message:
     timestamp: str
     author: str
     text: str
+    reply_to_message_id: str | None = None
+    reply_parent: Message | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -131,6 +145,7 @@ class OpenRouterClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.response_model: str | None = None
+        self.usage: dict[str, Any] | None = None
 
     @classmethod
     def from_env(cls) -> "OpenRouterClient":
@@ -154,13 +169,8 @@ class OpenRouterClient:
 
     def complete(self, *, system_prompt: str, user_prompt: str) -> str:
         self.response_model = None
-        payload = {
-            **self.generation_options(),
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
+        self.usage = None
+        payload = self.request_payload(system_prompt, user_prompt)
         request = Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -174,20 +184,14 @@ class OpenRouterClient:
             with urlopen(request, timeout=self.timeout) as response:
                 body = json.load(response)
         except HTTPError as error:
-            details = _http_error_details(error, self.api_key)
-            if error.code == 429:
-                code = "rate_limit"
-            elif error.code in {408, 504}:
-                code = "timeout"
-            elif error.code == 413:
-                code = "context_too_large"
-            elif error.code in {401, 403}:
-                code = "configuration"
-            elif error.code >= 500:
-                code = "unavailable"
-            else:
-                code = "unknown"
-            raise AgentError(details, code=code) from error
+            with error:
+                try:
+                    body = json.loads(error.read(32_768))
+                except (ValueError, OSError):
+                    body = None
+                headers = error.headers or {}
+                retry_after = headers.get("Retry-After")
+            raise provider_error(error.code, body, retry_after) from None
         except URLError as error:
             code = "timeout" if isinstance(error.reason, TimeoutError) else "unavailable"
             raise AgentError("OpenRouter connection failed or timed out", code=code) from error
@@ -198,6 +202,30 @@ class OpenRouterClient:
         except OSError as error:
             raise AgentError("OpenRouter connection failed", code="unavailable") from error
 
+        return self.decode_response(body)
+
+    def request_payload(
+        self, system_prompt: str, user_prompt: str,
+    ) -> dict[str, Any]:
+        """Builds the same completion payload for each HTTP transport."""
+        return {
+            **self.generation_options(),
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+    def decode_response(self, body: Any) -> str:
+        """Validates the provider envelope and records usage for measurement."""
+        if isinstance(body, dict):
+            self.usage = body.get("usage")
+            model = body.get("model")
+            self.response_model = model if isinstance(model, str) else None
+            if isinstance(body.get("error"), dict):
+                status = body["error"].get("code", 0)
+                status = status if isinstance(status, int) else 0
+                raise provider_error(status, body, None)
         try:
             choice = body["choices"][0]
             content = choice["message"]["content"]
@@ -208,34 +236,171 @@ class OpenRouterClient:
             raise AgentError("OpenRouter did not return a complete answer", code="invalid_response")
         if not isinstance(content, str) or not content.strip():
             raise AgentError("OpenRouter returned an empty or non-text response", code="invalid_response")
-        model = body.get("model")
-        self.response_model = model if isinstance(model, str) else None
         return content
 
 
-def _http_error_details(error: HTTPError, api_key: str) -> str:
-    parts = [f"OpenRouter returned HTTP {error.code}"]
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
     try:
-        data = json.loads(error.read(32_768))
-        detail = data.get("error") if isinstance(data, dict) else None
-        if isinstance(detail, dict):
-            message = detail.get("message")
-            if isinstance(message, str):
-                parts.append(message)
-            metadata = detail.get("metadata")
-            if isinstance(metadata, dict):
-                provider = metadata.get("provider_name")
-                if isinstance(provider, str):
-                    parts.append(f"Provider: {provider}")
-    except (ValueError, OSError):
-        pass
-    finally:
-        error.close()
-    retry_after = error.headers.get("Retry-After") if error.headers else None
-    if retry_after:
-        parts.append(f"Retry-After: {retry_after}")
-    # Read only structured diagnostic fields, never the raw provider payload.
-    return "; ".join(part.replace(api_key, "[redacted]")[:500] for part in parts)
+        seconds = float(value)
+    except ValueError:
+        try:
+            deadline = email_utils.parsedate_to_datetime(value)
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+            seconds = (deadline - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def provider_error(
+    status: int, body: Any, retry_after: str | None,
+) -> AgentError:
+    """Maps structured provider errors to stable codes without private text."""
+    detail = body.get("error") if isinstance(body, dict) else None
+    provider_code = detail.get("code") if isinstance(detail, dict) else None
+    if status == 429:
+        code = "rate_limit"
+    elif status in {408, 504}:
+        code = "timeout"
+    elif status == 413 or provider_code in (
+        "context_length_exceeded", "context_window_exceeded",
+    ):
+        code = "context_too_large"
+    elif status in {401, 402, 403, 404}:
+        code = "configuration"
+    elif status >= 500:
+        code = "unavailable"
+    elif 400 <= status < 500:
+        code = "provider_rejected"
+    else:
+        code = "invalid_response"
+    return AgentError(
+        f"OpenRouter HTTP {status}" if status else "OpenRouter response error",
+        code=code, retry_after=_retry_after_seconds(retry_after),
+    )
+
+
+@dataclass(frozen=True)
+class PreparedContext:
+    """Prompt inputs and IDs allowed as evidence for one course."""
+
+    user_prompt: str
+    authors: dict[str, str]
+    period_ids: set[str]
+
+    def parse(self, raw_result: str) -> SummaryResult:
+        """Validates citations and the required in-period anchor."""
+        result = _parse_result(raw_result, set(self.authors))
+        for section in (
+            result.homework, result.deadlines, result.key_points,
+            result.uncertainties,
+        ):
+            for item in section:
+                if self.period_ids.isdisjoint(item.source_message_ids):
+                    raise AgentError(
+                        "Expected an in-period source", code="invalid_sources"
+                    )
+        return replace(result, author_names=self.authors)
+
+
+def _prompt_message(
+    message: Message, *, include_replies: bool,
+) -> dict[str, str]:
+    entry = {
+        "id": message.id, "timestamp": message.timestamp,
+        "author": message.author, "text": message.text,
+    }
+    if include_replies and message.reply_to_message_id is not None:
+        entry["reply_to_message_id"] = message.reply_to_message_id
+    return entry
+
+
+def prepare_context(
+    request: SummaryRequest, messages: Sequence[Message],
+    *, include_replies: bool = True,
+) -> PreparedContext | None:
+    """Builds a bounded prompt with separately marked reply-parent context."""
+    start = _timestamp(request.period_start)
+    end = _timestamp(request.period_end)
+    _validate_request(request, start, end)
+    ordered = []
+    authors: dict[str, str] = {}
+    for message in messages:
+        if not isinstance(message.id, str) or not message.id.strip():
+            raise AgentError("Message IDs must be non-empty strings")
+        if message.id in authors:
+            raise AgentError("Message IDs must be unique within the chat")
+        if not (isinstance(message.text, str)
+                and isinstance(message.author, str)):
+            raise AgentError("Message text and author must be strings")
+        timestamp = _timestamp(message.timestamp)
+        if not start <= timestamp < end:
+            raise AgentError(
+                "Message timestamp is outside the requested period"
+            )
+        ordered.append((timestamp, message))
+        authors[message.id] = message.author.strip() or "неизвестен"
+    if not ordered:
+        return None
+
+    ordered.sort(key=lambda pair: pair[0])
+    period_ids = set(authors)
+    parents = []
+    if include_replies:
+        for timestamp, message in ordered:
+            parent = message.reply_parent
+            if (
+                parent is not None and parent.id == message.reply_to_message_id
+                and parent.id not in authors
+                and _timestamp(parent.timestamp) <= timestamp
+            ):
+                parents.append(_prompt_message(parent, include_replies=False))
+                authors[parent.id] = parent.author.strip() or "неизвестен"
+
+    context = {
+        "chat_id": request.chat_id,
+        "period": {"start": request.period_start, "end": request.period_end},
+        "summary_type": request.summary_type,
+        "student_request": request.user_request,
+        "messages": [
+            _prompt_message(message, include_replies=include_replies)
+            for _, message in ordered
+        ],
+    }
+    if parents:
+        context["reply_parents"] = parents
+    user_prompt = json.dumps(context, ensure_ascii=False)
+    if len(user_prompt) > _MAX_CONTEXT_CHARS:
+        raise AgentError(
+            "Context is too large; select a shorter period",
+            code="context_too_large",
+        )
+    return PreparedContext(user_prompt, authors, period_ids)
+
+
+def _validate_request(
+    request: SummaryRequest, start: datetime, end: datetime,
+) -> None:
+    if start >= end:
+        raise AgentError("period_start must be earlier than period_end")
+    if not isinstance(request.chat_id, str) or not request.chat_id.strip():
+        raise AgentError("chat_id must be a non-empty string")
+    if not isinstance(request.user_request, str):
+        raise AgentError("user_request must be a string")
+    if request.summary_type not in _SUMMARY_TYPES:
+        raise AgentError("Unsupported summary type")
+
+
+def empty_summary() -> SummaryResult:
+    """Returns the result for a period with no usable messages."""
+    return SummaryResult(
+        overview="За указанный период сообщений нет.",
+        homework=[], deadlines=[], key_points=[], uncertainties=[],
+        has_messages=False,
+    )
 
 
 class Summarizer:
@@ -248,71 +413,58 @@ class Summarizer:
     def summarize(
         self, request: SummaryRequest, messages: list[Message] | None = None
     ) -> SummaryResult:
-        """Получить сообщения из БД; явный список поддерживается для CLI-фикстур."""
-        start = _timestamp(request.period_start)
-        end = _timestamp(request.period_end)
-        if start >= end:
-            raise AgentError("period_start must be earlier than period_end")
-        if not isinstance(request.chat_id, str) or not request.chat_id.strip():
-            raise AgentError("chat_id must be a non-empty string")
-        if not isinstance(request.user_request, str):
-            raise AgentError("user_request must be a string")
-
+        """Summarizes a course or an explicit fixture through a sync client."""
         if messages is None:
+            start = _timestamp(request.period_start).astimezone(timezone.utc)
+            end = _timestamp(request.period_end).astimezone(timezone.utc)
+            _validate_request(request, start, end)
             rows = db.get_messages_in_window(
-                [int(request.chat_id)],
-                start.astimezone(timezone.utc).isoformat(),
-                end.astimezone(timezone.utc).isoformat(),
+                [int(request.chat_id)], start.isoformat(), end.isoformat(),
+                include_reply_parents=True,
+                limit_per_chat=MAX_CONTEXT_MESSAGES + 1,
             )
-            messages = _messages_from_rows(rows)
-
-        ordered = []
-        source_ids = set()
-        for message in messages:
-            if not isinstance(message.id, str) or not message.id.strip():
-                raise AgentError("Message IDs must be non-empty strings")
-            if message.id in source_ids:
-                raise AgentError("Message IDs must be unique within the chat")
-            if not isinstance(message.text, str) or not isinstance(message.author, str):
-                raise AgentError("Message text and author must be strings")
-            timestamp = _timestamp(message.timestamp)
-            if not start <= timestamp < end:
-                raise AgentError("Message timestamp is outside the requested period")
-            ordered.append((timestamp, message))
-            source_ids.add(message.id)
-        ordered.sort(key=lambda pair: pair[0])
-
-        if not ordered:
-            return SummaryResult(
-                overview="За указанный период сообщений нет.",
-                homework=[],
-                deadlines=[],
-                key_points=[],
-                uncertainties=[],
-                has_messages=False,
-            )
-
-        context = {
-            "chat_id": request.chat_id,
-            "period": {
-                "start": request.period_start,
-                "end": request.period_end,
-            },
-            "student_request": request.user_request,
-            "messages": [asdict(message) for _, message in ordered],
-        }
-        user_prompt = json.dumps(context, ensure_ascii=False)
-        if len(user_prompt) > 100_000:
-            raise AgentError("Context is too large; select a shorter period", code="context_too_large")
+            messages = messages_from_rows(rows)
+        context = prepare_context(request, messages)
+        if context is None:
+            return empty_summary()
         raw_result = self.client.complete(
-            system_prompt=self.system_prompt,
-            user_prompt=user_prompt,
+            system_prompt=self.system_prompt, user_prompt=context.user_prompt,
         )
-        result = _parse_result(raw_result, source_ids)
-        return replace(result, author_names={
-            message.id: message.author.strip() or "неизвестен"
-            for _, message in ordered
-        })
+        return context.parse(raw_result)
+
+
+def summary_cache_key(
+    request: SummaryRequest, system_prompt: str,
+    clients: Sequence[OpenRouterClient],
+) -> str:
+    """Identifies the exact prompt, model policy and normalized input."""
+    request_parameters = asdict(request)
+    request_parameters.pop("queue_claim")
+    identity = {
+        "request": request_parameters,
+        "system_prompt": system_prompt,
+        "providers": [
+            {
+                "options": client.generation_options(),
+                "endpoint": client.base_url,
+            }
+            for client in clients
+        ],
+        "version": _SUMMARY_CACHE_VERSION,
+    }
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def normalize_period(request: SummaryRequest) -> SummaryRequest:
+    """Validates the half-open period and normalizes its timestamps to UTC."""
+    start = _timestamp(request.period_start).astimezone(timezone.utc)
+    end = _timestamp(request.period_end).astimezone(timezone.utc)
+    _validate_request(request, start, end)
+    return replace(
+        request, period_start=start.isoformat(), period_end=end.isoformat()
+    )
 
 
 def summarize_cached(
@@ -324,30 +476,17 @@ def summarize_cached(
     The caller checks Telegram membership before invoking this function and
     before delivering the result. The client belongs to this request.
     """
-    start = _timestamp(request.period_start).astimezone(timezone.utc)
-    end = _timestamp(request.period_end).astimezone(timezone.utc)
-    if start >= end:
-        raise AgentError("period_start must be earlier than period_end")
-    request = replace(
-        request, period_start=start.isoformat(), period_end=end.isoformat()
-    )
+    request = normalize_period(request)
+    start = _timestamp(request.period_start)
+    end = _timestamp(request.period_end)
     chat_id = int(request.chat_id)
     summarizer = Summarizer(client, system_prompt)
-    request_parameters = asdict(request)
-    request_parameters.pop("queue_claim")
-    identity = {
-        "request": request_parameters,
-        "system_prompt": summarizer.system_prompt,
-        "generation_options": client.generation_options(),
-        "endpoint": client.base_url,
-        "version": _SUMMARY_CACHE_VERSION,
-    }
-    key = hashlib.sha256(
-        json.dumps(identity, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    key = summary_cache_key(request, summarizer.system_prompt, (client,))
     if request.queue_claim is not None:
         return _summarize_shared(request, client, summarizer, store, key)
-    revision, rows, cached = store.read_summary_input(chat_id, start, end, key)
+    revision, rows, cached = store.read_summary_input(
+        chat_id, start, end, key, limit=MAX_CONTEXT_MESSAGES + 1,
+    )
     if cached is not None:
         return cached
     payload = _summary_payload(summarizer, request, rows)
@@ -368,7 +507,9 @@ def _summarize_shared(
     end = _timestamp(request.period_end)
     lease_seconds = client.timeout + 5
     stop_at = time.monotonic() + lease_seconds + 5
-    revision, rows, cached = store.read_summary_input(chat_id, start, end, key)
+    revision, rows, cached = store.read_summary_input(
+        chat_id, start, end, key, limit=MAX_CONTEXT_MESSAGES + 1,
+    )
     while time.monotonic() < stop_at:
         if cached is not None:
             return cached
@@ -378,7 +519,7 @@ def _summarize_shared(
         )
         if decision.state == "refresh":
             revision, rows, cached = store.read_summary_input(
-                chat_id, start, end, key
+                chat_id, start, end, key, limit=MAX_CONTEXT_MESSAGES + 1,
             )
         elif decision.state == "owner":
             assert decision.work_id is not None and decision.token is not None
@@ -423,27 +564,48 @@ def _run_shared(
 def _summary_payload(
     summarizer: Summarizer, request: SummaryRequest, rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    result = summarizer.summarize(request, _messages_from_rows(rows))
+    messages = messages_from_rows(rows)
+    return summary_payload(summarizer.summarize(request, messages))
+
+
+def summary_payload(result: SummaryResult) -> dict[str, Any]:
+    """Adds authors and an explicit empty-period flag for user interfaces."""
     payload = result.to_dict(include_authors=True)
     payload["has_messages"] = result.has_messages
     return payload
 
 
-def _messages_from_rows(rows: Sequence[Mapping[str, Any]]) -> list[Message]:
+def messages_from_rows(rows: Sequence[Mapping[str, Any]]) -> list[Message]:
+    """Converts storage rows and their same-course parents to model inputs."""
+    if len(rows) > MAX_CONTEXT_MESSAGES:
+        raise AgentError(
+            "Too many messages; select a shorter period",
+            code="context_too_large",
+        )
     messages = []
-    # The timestamp sort preserves message ID order for equal timestamps.
-    for row in sorted(rows, key=lambda item: item["message_id"]):
-        text = row.get("text")
-        timestamp = normalize.utc_sort_key(row["date"])
-        if not isinstance(text, str) or not text.strip() or timestamp is None:
-            continue
-        messages.append(Message(
-            id=str(row["message_id"]), timestamp=timestamp,
-            author=str((row.get("author_name") or "").strip()
-                       or row.get("author_id") or "Неизвестный автор"),
-            text=text,
-        ))
+    ordered = sorted(rows, key=lambda row: row["message_id"])
+    for row in ordered:
+        message = _message_from_row(row)
+        if message is not None:
+            messages.append(message)
     return messages
+
+
+def _message_from_row(row: Mapping[str, Any]) -> Message | None:
+    text = row.get("text")
+    timestamp = normalize.utc_sort_key(row["date"])
+    if not isinstance(text, str) or not text.strip() or timestamp is None:
+        return None
+    reply_id = row.get("reply_to_message_id")
+    parent = row.get("reply_parent")
+    return Message(
+        id=str(row["message_id"]), timestamp=timestamp,
+        author=str((row.get("author_name") or "").strip()
+                   or row.get("author_id") or "Неизвестный автор"),
+        text=text,
+        reply_to_message_id=str(reply_id) if reply_id is not None else None,
+        reply_parent=_message_from_row(parent) if parent is not None else None,
+    )
 
 
 def _timestamp(value: str) -> datetime:

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS summary_work (
     lease_until REAL NOT NULL,
     result_json TEXT,
     error_code TEXT,
+    retry_at REAL,
     CHECK (
         (token IS NOT NULL AND result_json IS NULL AND error_code IS NULL)
         OR (token IS NULL AND ((result_json IS NULL) != (error_code IS NULL)))
@@ -46,6 +47,15 @@ class Decision:
     token: str | None = None
     result: dict[str, Any] | None = None
     error_code: str | None = None
+    retry_at: float | None = None
+
+
+def upgrade_schema(conn: sqlite3.Connection) -> None:
+    """Preserves shared outcomes when adding provider retry timestamps."""
+    columns = conn.execute("PRAGMA table_info(summary_work)")
+    if not any(row["name"] == "retry_at" for row in columns):
+        conn.execute("ALTER TABLE summary_work ADD COLUMN retry_at REAL")
+
 
 
 def current_revision(conn: sqlite3.Connection, chat_id: int) -> int:
@@ -174,7 +184,10 @@ class SummaryWorkStore:
         if work["result_json"] is not None:
             return Decision("ready", result=json.loads(work["result_json"]))
         if work["error_code"] is not None:
-            return Decision("failed", error_code=work["error_code"])
+            return Decision(
+                "failed", error_code=work["error_code"],
+                retry_at=work["retry_at"],
+            )
         if work["lease_until"] > now:
             return Decision("wait")
         token = uuid.uuid4().hex
@@ -189,7 +202,7 @@ class SummaryWorkStore:
     def finish(
         self, work_id: int, token: str, *,
         result: Mapping[str, Any] | None = None, error_code: str | None = None,
-        cacheable: bool = False,
+        cacheable: bool = False, retry_at: float | None = None,
     ) -> bool:
         """Publishes an outcome once and optionally updates the current cache.
 
@@ -204,10 +217,11 @@ class SummaryWorkStore:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "UPDATE summary_work SET token = NULL, result_json = ?, "
-                "error_code = ? WHERE work_id = ? AND token = ? "
+                "error_code = ?, retry_at = ? "
+                "WHERE work_id = ? AND token = ? "
                 "AND lease_until > ? "
                 "RETURNING chat_id, request_key, revision",
-                (encoded, error_code, work_id, token, time.time()),
+                (encoded, error_code, retry_at, work_id, token, time.time()),
             ).fetchone()
             if row is None:
                 return False

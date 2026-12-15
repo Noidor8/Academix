@@ -1,38 +1,49 @@
+"""Validates course requests and maps generation errors for the Telegram UI."""
+
 import asyncio
 import logging
 import sqlite3
+from typing import Any
 
+from academix.bot import errors
+from academix.bot import integration
+from academix.bot import validation
 from academix_agent import agent
-
-from . import integration
-from .errors import SummaryError
-from .validation import validate_request
 
 
 logger = logging.getLogger(__name__)
+SummaryError = errors.SummaryError
 
 
-async def create_summary(request: dict, *, timeout: float = 60) -> dict:
-    validated = validate_request(request)
+async def create_summary(
+    request: dict[str, Any], *, timeout: float = 60,
+) -> dict[str, Any]:
+    """Returns the validated result for one authorized course."""
+    validated = validation.validate_request(request)
     validated["summary_type"] = request.get("summary_type", "full")
     try:
         async with asyncio.timeout(timeout):
             result = await integration.call_agent(validated)
-            if result is None:
-                return {}
             if not isinstance(result, dict):
-                raise SummaryError("invalid_response")
+                raise errors.SummaryError("invalid_response")
             return result
     except TimeoutError:
-        raise SummaryError("timeout") from None
+        integration.request_retry()
+        raise errors.SummaryError("timeout") from None
     except sqlite3.Error:
-        raise SummaryError("database") from None
+        integration.request_retry()
+        raise errors.SummaryError("database") from None
     except NotImplementedError:
-        raise SummaryError("unavailable") from None
-    except SummaryError:
+        raise errors.SummaryError("unavailable") from None
+    except errors.SummaryError:
         raise
     except agent.AgentError as error:
-        raise SummaryError(error.code) from None
+        if error.code == "shared_pending":
+            integration.wait_for_shared_work()
+            raise errors.SummaryError("timeout") from None
+        if error.code in agent.TEMPORARY_ERRORS:
+            integration.request_retry(error.retry_after)
+        raise errors.SummaryError(error.code) from None
     except Exception as error:
         logger.warning("Ошибка интеграции: %s", type(error).__name__)
-        raise SummaryError("unknown") from None
+        raise errors.SummaryError("unknown") from None

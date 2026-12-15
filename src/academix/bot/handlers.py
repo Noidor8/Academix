@@ -4,14 +4,17 @@ import asyncio
 import datetime
 import logging
 import sqlite3
+from typing import Any
 from secrets import token_hex
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from academix import db
+from academix.bot import course_aliases
+from academix.bot import integration
 from academix.telegram.access import AsyncTelegramAccessChecker
 
 from .errors import error_keyboard, error_text
@@ -63,78 +66,132 @@ async def available_courses(bot, user_id: int) -> tuple[dict[int, str], bool]:
     return courses, check_failed
 
 
-async def generate_summary(bot, user_id, data, *, zone=None):
+async def generate_summary(
+    bot: Bot, user_id: int, data: dict[str, Any],
+    *, zone: datetime.tzinfo | None = None,
+) -> tuple[str, list[list[int | str | None]]]:
+    """Produces independent course outcomes for delivery through D2."""
     start = datetime.datetime.fromisoformat(data["period_start"])
     end = datetime.datetime.fromisoformat(data["period_end"])
     zone = zone or start.tzinfo
+    if zone is None:
+        raise ValueError("The period must include a time zone")
     period = format_period(start, end, zone)
     start = start.astimezone(datetime.timezone.utc)
     end = end.astimezone(datetime.timezone.utc)
     request_data = {
         **data, "period_start": start.isoformat(), "period_end": end.isoformat()
     }
+    selected = list(dict.fromkeys(data["selected"]))
+    if not selected:
+        code = "access_changed"
+        return "failed", [[None, error_text(code), code]]
     checker = AsyncTelegramAccessChecker(bot)
-    selected = data["selected"]
     titles = {
         row["chat_id"]: row["chat_title"] or "Учебный чат"
         for row in await asyncio.to_thread(db.list_chats)
         if row["active"] is not False
     }
-    decisions = await asyncio.gather(*(
-        checker.check(chat_id, user_id) for chat_id in selected if chat_id in titles
-    ))
-    if any(decision.reason == "membership_check_failed" for decision in decisions):
-        return "failed", [[None, error_text("access_check_failed"), "access_check_failed"]]
-    if len(decisions) != len(selected) or any(not item.allowed for item in decisions):
-        return "failed", [[None, error_text("access_changed"), "access_changed"]]
-
-    kind = data["summary_type"]
-    await asyncio.to_thread(
-        db.save_user_preferences, user_id, db.UserPreferences(tuple(selected), kind)
+    known = [chat_id for chat_id in selected if chat_id in titles]
+    checked = await asyncio.gather(
+        *(checker.check(chat_id, user_id) for chat_id in known)
     )
-    section = TYPES[kind][1]
+    decisions = dict(zip(known, checked))
+    kind = data["summary_type"]
+    authorized = tuple(
+        chat_id for chat_id in known if decisions[chat_id].allowed
+    )
+    if authorized == tuple(selected):
+        await asyncio.to_thread(
+            db.save_user_preferences, user_id,
+            db.UserPreferences(authorized, kind),
+        )
+
     chunks = []
     completed = 0
     for chat_id in selected:
-        # Membership can change while another course is being summarized.
-        if len(selected) > 1:
-            decision = await checker.check(chat_id, user_id)
-            if not decision.allowed:
-                code = "access_check_failed" if decision.reason == "membership_check_failed" else "access_changed"
-                chunks.append([None, error_text(code), code])
-                continue
-        request = {**request_data, "chat_id": str(chat_id)}
-        if section:
-            focus = f"Тема сводки: {TYPES[kind][0].split(maxsplit=1)[1]}."
-            request["user_request"] = f"{focus} {data['user_request']}".strip()[:4000]
-        try:
-            history = await asyncio.to_thread(history_notes, chat_id, start, end, zone)
-        except (sqlite3.Error, ValueError, db.TelegramIngestError) as error:
-            if (isinstance(error, db.TelegramIngestError)
-                    and error.code != "storage_unavailable"):
-                raise
-            history = "Не удалось проверить полноту и свежесть истории."
-        code = None
-        cached = ""
-        try:
-            result = await create_summary(request)
-            cached = cache_note(result.get("cached_at_utc"), zone)
-            if section:
-                result = {section: result.get(section), "has_messages": result.get("has_messages")}
-            body = format_summary(result, chat_id=chat_id)
-            completed += 1
-        except SummaryError as error:
-            code = error.code
-            body = error_text(code)
-        except ValueError:
-            code = "invalid_response"
-            body = error_text(code)
-        header = f"🎓 {titles[chat_id][:120]}\n📅 {period}"
-        text = "\n\n".join(part for part in (header, cached, body, f"История курса\n{history}") if part)
-        chunks.extend([chat_id, chunk, code] for chunk in split_message(text) if chunk.strip())
+        decision = decisions.get(chat_id)
+        code = "access_changed"
+        if decision is not None and decision.allowed:
+            try:
+                async with asyncio.timeout(integration.remaining_time()):
+                    if len(selected) > 1:
+                        # Membership can change during another course's work.
+                        decision = await checker.check(chat_id, user_id)
+                    if decision.allowed:
+                        parts, code = await _render_course(
+                            chat_id, titles[chat_id], period, request_data,
+                            start, end, zone,
+                        )
+                        chunks.extend(parts)
+                        completed += code is None
+                        continue
+            except TimeoutError:
+                integration.request_retry()
+                code = "timeout"
+        if (
+            decision is not None
+            and decision.reason == "membership_check_failed"
+        ):
+            code = "access_check_failed"
+        chunks.append([None, error_text(code), code])
     if not completed:
         return "failed", chunks
     return ("ready" if completed == len(selected) else "partial"), chunks
+
+
+async def _render_course(
+    chat_id: int, title: str, period: str, data: dict[str, Any],
+    start: datetime.datetime, end: datetime.datetime, zone: datetime.tzinfo,
+) -> tuple[list[list[int | str | None]], str | None]:
+    kind = data["summary_type"]
+    section = TYPES[kind][1]
+    request = {**data, "chat_id": str(chat_id)}
+    try:
+        history = await asyncio.to_thread(
+            history_notes, chat_id, start, end, zone,
+        )
+    except (sqlite3.Error, ValueError, db.TelegramIngestError) as error:
+        if (
+            isinstance(error, db.TelegramIngestError)
+            and error.code != "storage_unavailable"
+        ):
+            raise
+        history = "Не удалось проверить полноту и свежесть истории."
+
+    code = None
+    cached = ""
+    try:
+        result = await create_summary(request)
+        cached = cache_note(result.get("cached_at_utc"), zone)
+        if section:
+            projected = {
+                section: result.get(section),
+                "has_messages": result.get("has_messages"),
+            }
+            if kind == "deadlines":
+                projected["homework"] = [
+                    item for item in result.get("homework") or []
+                    if item.get("deadline")
+                ]
+            elif kind == "assignments":
+                projected["key_points"] = result.get("key_points")
+            result = projected
+        body = format_summary(result, chat_id=chat_id)
+    except SummaryError as error:
+        code = error.code
+        body = error_text(code)
+    except ValueError:
+        code = "invalid_response"
+        body = error_text(code)
+    header = f"🎓 {title[:120]}\n📅 {period}"
+    text = "\n\n".join(part for part in (
+        header, cached, body, f"История курса\n{history}",
+    ) if part)
+    chunks = [
+        [chat_id, part, code] for part in split_message(text) if part.strip()
+    ]
+    return chunks, code
 
 
 def build_router(config: dict, queue: RequestQueue) -> Router:
@@ -241,6 +298,14 @@ def build_router(config: dict, queue: RequestQueue) -> Router:
         stored_selection = previous["selected"] if previous else preferences.chat_ids if preferences else ()
         summary_type = previous["summary_type"] if previous else preferences.summary_type if preferences else "full"
         selected = [chat_id for chat_id in stored_selection if chat_id in courses]
+        course_query = course_aliases.parse(initial)
+        if course_query is not None and previous is None:
+            names, initial = course_query
+            selected, needs_choice = course_aliases.resolve(names, courses)
+            if needs_choice:
+                await message.answer(
+                    "Уточните курс кнопками. Проверьте уже отмеченные курсы."
+                )
         await state.set_data({
             **(previous or {}),
             "courses": courses,
@@ -283,6 +348,10 @@ def build_router(config: dict, queue: RequestQueue) -> Router:
                 await message.answer("Этот запрос уже недоступен. Начните новый через /summary.")
                 return
             await start(message, state, user_id, payload["user_request"], previous=payload, action=action)
+        except SummaryError as error:
+            await message.answer(
+                error_text(error.code), reply_markup=error_keyboard(error.code)
+            )
         except sqlite3.Error:
             await message.answer(error_text("database"), reply_markup=error_keyboard("database"))
         finally:

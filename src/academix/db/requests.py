@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS summary_requests (
     payload TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'queued',
     deadline_at REAL NOT NULL,
+    queue_deadline_at REAL,
     next_attempt_at REAL NOT NULL DEFAULT 0,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     claimed_at REAL,
@@ -45,8 +46,19 @@ _TIMEOUT_RESULT = json.dumps([
 ])
 
 RequestRow: TypeAlias = dict[str, Any]
-SubmitOutcome: TypeAlias = Literal["accepted", "duplicate", "conflict", "busy"]
+SubmitOutcome: TypeAlias = Literal[
+    "accepted", "duplicate", "conflict", "busy", "full",
+]
 ResultStatus: TypeAlias = Literal["ready", "partial", "failed"]
+
+
+def upgrade_schema(conn: sqlite3.Connection) -> None:
+    """Preserves pre-existing requests when adding a first-claim deadline."""
+    columns = conn.execute("PRAGMA table_info(summary_requests)")
+    if not any(row["name"] == "queue_deadline_at" for row in columns):
+        conn.execute(
+            "ALTER TABLE summary_requests ADD COLUMN queue_deadline_at REAL"
+        )
 
 
 class RequestStore:
@@ -138,6 +150,8 @@ class RequestStore:
         payload: Mapping[str, Any],
         *,
         deadline_at: float,
+        queue_deadline_at: float | None = None,
+        capacity: int | None = None,
     ) -> SubmitOutcome:
         """Submits one request for the authenticated user.
 
@@ -162,13 +176,27 @@ class RequestStore:
                 return "conflict"
             if not math.isfinite(deadline_at) or deadline_at <= now:
                 raise ValueError("The deadline must be finite and future")
+            if queue_deadline_at is not None and not (
+                now < queue_deadline_at <= deadline_at
+            ):
+                raise ValueError("Invalid first-claim deadline")
             self._expire_deadlines(conn, now)
+            if conn.execute(
+                "SELECT 1 FROM summary_requests WHERE user_id = ? "
+                "AND status IN ('queued', 'running')", (user_id,),
+            ).fetchone():
+                return "busy"
+            if capacity is not None and conn.execute(
+                "SELECT count(*) FROM summary_requests "
+                "WHERE status IN ('queued', 'running')"
+            ).fetchone()[0] >= capacity:
+                return "full"
             inserted = conn.execute(
                 """INSERT INTO summary_requests
                     (request_id, user_id, delivery_chat_id, panel_id,
-                     payload, deadline_at)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (request_id, *identity, deadline_at),
+                     payload, deadline_at, queue_deadline_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                (request_id, *identity, deadline_at, queue_deadline_at),
             ).rowcount
             return "accepted" if inserted else "busy"
 
@@ -232,8 +260,12 @@ class RequestStore:
             """UPDATE summary_requests
             SET status = 'failed', claim_token = NULL, lease_until = NULL,
                 result = ?, delivery_status = 'pending'
-            WHERE status IN ('queued', 'running') AND deadline_at <= ?""",
-            (_TIMEOUT_RESULT, now),
+            WHERE status IN ('queued', 'running') AND (
+                deadline_at <= ? OR
+                (status = 'queued' AND attempt_count = 0
+                 AND queue_deadline_at <= ?)
+            )""",
+            (_TIMEOUT_RESULT, now, now),
         )
 
     def claim(self, *, lease_seconds: float) -> RequestRow | None:
@@ -245,6 +277,7 @@ class RequestStore:
                 """UPDATE summary_requests
                 SET status = 'running', claimed_at = ?, claim_token = ?,
                     lease_until = min(deadline_at, ?),
+                    queue_deadline_at = NULL,
                     attempt_count = attempt_count + 1
                 WHERE rowid = (
                     SELECT rowid FROM summary_requests
@@ -278,21 +311,28 @@ class RequestStore:
 
     def retry(
         self, request_id: str, token: str, *, next_attempt_at: float,
+        shared_pending: bool = False,
     ) -> bool:
-        """Reschedules a live claim if the next attempt fits the deadline."""
+        """Reschedules a claim within its deadline.
+
+        A subscriber waiting for another worker yields its slot and retains
+        its attempt budget and existing shared outcomes.
+        """
         if not math.isfinite(next_attempt_at):
             raise ValueError("The next attempt time must be finite")
         with self._write() as (conn, now):
             updated = conn.execute(
                 """UPDATE summary_requests
                 SET status = 'queued', next_attempt_at = ?,
+                    attempt_count = attempt_count - ?,
                     claim_token = NULL, lease_until = NULL
                 WHERE request_id = ? AND status = 'running'
                     AND claim_token = ? AND lease_until > ?
                     AND deadline_at > ?""",
-                (next_attempt_at, request_id, token, now, next_attempt_at),
+                (next_attempt_at, int(shared_pending), request_id, token, now,
+                 next_attempt_at),
             ).rowcount
-            if updated:
+            if updated and not shared_pending:
                 conn.execute(
                     "DELETE FROM summary_subscriptions WHERE request_id = ? "
                     "AND work_id IN (SELECT work_id FROM summary_work "

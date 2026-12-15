@@ -13,16 +13,19 @@ from aiogram import exceptions
 from aiogram import types
 
 from academix.bot import errors
+from academix.bot import generation_config
 from academix.bot import integration
 from academix.db import requests
 from academix.db import storage
 from academix.telegram import access
+from academix_agent import async_generation
 
 
 logger = logging.getLogger(__name__)
 STATUSES = {
     "queued": "✅ Запрос принят. Ожидает обработки.",
     "running": "⏳ Запрос обрабатывается.",
+    "retrying": "⏳ Временный сбой. Запрос поставлен в очередь на повтор.",
     "ready": "✅ Сводка готова.",
     "partial": "⚠️ Готова часть сводок.",
     "failed": "⚠️ Ошибка. Сводку подготовить не удалось.",
@@ -31,11 +34,9 @@ STATUSES = {
 DELIVERY_RETRY_SECONDS = 30
 
 
-REQUEST_LIFETIME_SECONDS = 900
-GENERATION_TIMEOUT_SECONDS = 300
-GENERATION_LEASE_SECONDS = 360
 DELIVERY_LEASE_SECONDS = 120
-REQUEST_WORKERS = 4
+REQUEST_WORKERS = generation_config.GenerationConfig.workers
+_WORKER_POLL_SECONDS = 1.0
 
 _Chunks: TypeAlias = list[list[int | str | None]]
 _Generate: TypeAlias = Callable[
@@ -47,8 +48,13 @@ _Generate: TypeAlias = Callable[
 class RequestQueue:
     """Publishes Telegram UI state and runs the existing summary worker."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self, path: Path,
+        config: generation_config.GenerationConfig | None = None,
+    ) -> None:
         self.path = path
+        self.config = config or generation_config.GenerationConfig()
+        self.generation: async_generation.Generation | None = None
         self.wake = asyncio.Event()
         self.publish_lock = asyncio.Lock()
 
@@ -60,7 +66,7 @@ class RequestQueue:
         store = storage.Storage(self.path).requests
         count = store.import_legacy(
             self.path.with_suffix(".requests.sqlite3"),
-            lifetime_seconds=REQUEST_LIFETIME_SECONDS,
+            lifetime_seconds=self.config.lifetime,
             interrupted_text=errors.error_text("interrupted"),
         )
         if count:
@@ -73,10 +79,15 @@ class RequestQueue:
     ) -> bool:
         """Accepts a request and publishes its cancel button after commit."""
         async with self.publish_lock:
+            now = time.time()
             outcome = await asyncio.to_thread(
                 self._store.submit, request_id, user_id, chat_id, panel_id,
-                payload, deadline_at=time.time() + REQUEST_LIFETIME_SECONDS,
+                payload, deadline_at=now + self.config.lifetime,
+                queue_deadline_at=now + self.config.queue_seconds,
+                capacity=self.config.capacity,
             )
+            if outcome == "full":
+                raise errors.SummaryError("queue_full")
             if outcome != "accepted":
                 return False
             try:
@@ -142,7 +153,8 @@ class RequestQueue:
             row = None
             if delivery is None:
                 row = await asyncio.to_thread(
-                    self._store.claim, lease_seconds=GENERATION_LEASE_SECONDS,
+                    self._store.claim,
+                    lease_seconds=self.config.attempt_seconds + 15,
                 )
         if row is not None:
             await self._generate(bot, generate, row)
@@ -157,31 +169,80 @@ class RequestQueue:
     async def _generate(
         self, bot: aiogram.Bot, generate: _Generate, row: requests.RequestRow,
     ) -> None:
-        await self._show_status(bot, row)
-        remaining = row["lease_until"] - time.time()
-        if remaining <= 0:
+        request_id, token = row["request_id"], row["claim_token"]
+        number = row["attempt_count"]
+        if number > self.config.max_attempts:
+            await asyncio.to_thread(
+                self._store.complete, request_id, token, "failed",
+                _error_chunk("interrupted"),
+            )
             return
+        deadline = min(
+            row["claimed_at"] + self.config.attempt_seconds, row["lease_until"]
+        )
+        attempt = None
+        if self.generation is not None:
+            attempt = integration.Attempt(self.generation, deadline)
         try:
-            async with asyncio.timeout(
-                min(GENERATION_TIMEOUT_SECONDS, remaining),
-            ):
-                with integration.use_queue_claim(
-                    row["request_id"], row["claim_token"]
+            async with asyncio.timeout(max(0.0, deadline - time.time())):
+                await self._show_status(bot, row)
+                with (
+                    integration.use_queue_claim(request_id, token),
+                    integration.use_attempt(attempt),
                 ):
                     status, chunks = await generate(
                         bot, row["user_id"], row["payload"],
                     )
         except TimeoutError:
             status, chunks = "failed", _error_chunk("timeout")
+            if attempt is not None:
+                attempt.request_retry()
         except sqlite3.Error:
             status, chunks = "failed", _error_chunk("database")
-        except Exception:
-            logger.warning("Ошибка подготовки сводки")
+            if attempt is not None:
+                attempt.request_retry()
+        except Exception as error:
+            logger.warning(
+                "summary request_id=%s code=unknown exception=%s",
+                request_id, type(error).__name__,
+            )
             status, chunks = "failed", _error_chunk("unknown")
+
+        if attempt is not None and await self._reschedule(bot, row, attempt):
+            return
         await asyncio.to_thread(
-            self._store.complete, row["request_id"], row["claim_token"],
-            status, chunks,
+            self._store.complete, request_id, token, status, chunks,
         )
+        logger.info(
+            "summary request_id=%s attempt=%d status=%s",
+            request_id, number, status,
+        )
+
+    async def _reschedule(
+        self, bot: aiogram.Bot, row: requests.RequestRow,
+        attempt: integration.Attempt,
+    ) -> bool:
+        number = row["attempt_count"]
+        if attempt.retry_at is not None and number < self.config.max_attempts:
+            retry_at = max(attempt.retry_at, time.time() + 2 ** min(number, 5))
+            status, shared_pending = "retrying", False
+        elif attempt.shared_pending:
+            retry_at = time.time() + _WORKER_POLL_SECONDS
+            status, shared_pending = "queued", True
+        else:
+            return False
+        request_id = row["request_id"]
+        async with self.publish_lock:
+            saved = await asyncio.to_thread(
+                self._store.retry, request_id, row["claim_token"],
+                next_attempt_at=retry_at, shared_pending=shared_pending,
+            )
+            if saved:
+                await self._panel(
+                    bot, status, row["delivery_chat_id"], row["panel_id"],
+                    _cancel_keyboard(request_id),
+                )
+            return saved
 
     async def _claim_delivery(self) -> requests.RequestRow | None:
         return await asyncio.to_thread(
@@ -256,8 +317,10 @@ class RequestQueue:
 
     async def run(self, bot: aiogram.Bot, generate: _Generate) -> None:
         """Runs a bounded set of workers until the bot shuts down."""
+        if self.generation is None:
+            raise ValueError("Configure the shared generation runtime first")
         async with asyncio.TaskGroup() as workers:
-            for _ in range(REQUEST_WORKERS):
+            for _ in range(self.config.workers):
                 workers.create_task(self._run_worker(bot, generate))
 
     async def _run_worker(self, bot: aiogram.Bot, generate: _Generate) -> None:
@@ -270,7 +333,7 @@ class RequestQueue:
                 logger.warning("Хранилище очереди временно недоступно")
             try:
                 await asyncio.wait_for(
-                    self.wake.wait(), timeout=DELIVERY_RETRY_SECONDS,
+                    self.wake.wait(), timeout=_WORKER_POLL_SECONDS,
                 )
             except TimeoutError:
                 pass

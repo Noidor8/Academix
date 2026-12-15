@@ -1,0 +1,44 @@
+{
+  "code_sha256": {
+    "src/academix_agent/async_generation.py": "9ab221ddfc5ea89c3a825f05f301d4ccd73f1229a4def441854c78fc10ce4077",
+    "src/academix/bot/request_queue.py": "6360bda0ce42970a1d7ef8a9d4bacc12e0748a027b895b6bae34d8ad7a658077",
+    "experiments/queue_load.py": "452d0f6548ac258c8cd3a8c912738b3b422d8960cde963b150edd6c027122ea7"
+  },
+  "utc": "2026-12-15T19:36:51.888613+00:00",
+  "base_commit": "76fcd47e66ca3e9635463898f5a28e411a697699",
+  "worker_count": 2,
+  "simulated": false,
+  "queue_limits": {
+    "rpm": 10
+  },
+  "measurements": [
+    {
+      "scenario": "openrouter",
+      "users": 1,
+      "ready": 1,
+      "error": 0,
+      "llm_calls": 1,
+      "wait_seconds": {
+        "median": 0.0116,
+        "p95": 0.0116
+      },
+      "total_seconds": {
+        "median": 6.9713,
+        "p95": 6.9713
+      },
+      "min_llm_call_gap_seconds": null,
+      "retry_panels": 0,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        1
+      ],
+      "status_counts": {
+        "ready": 1
+      },
+      "result": [
+        "🎓 Синтетический курс\n📅 14.10.2026\n\nОбзор\nВ чате опубликовано одно учебное задание с указанным сроком выполнения.\n\nДомашние задания\n\n• Лабораторная\n  Собрать результаты\n  Срок: до пятницы\n  Автор: Преподаватель\n  Источник · https://t.me/c/1234567890/12\n\nИстория курса\n• Неизвестно, с какого времени доступна история.\n• Свежесть истории неизвестна."
+      ],
+      "model": "meta/muse-ember-1.1:free"
+    }
+  ]
+}

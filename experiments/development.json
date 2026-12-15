@@ -1,0 +1,223 @@
+[
+  {
+    "id": "dev-problems",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Преподаватель",
+        "text": "ДЗ: решите задачи 3–7 из листка 2."
+      }
+    ],
+    "facts": [
+      {
+        "section": "homework",
+        "label": "Задачи 3–7",
+        "pattern": "задач|лист",
+        "sources": [
+          "1"
+        ],
+        "deadline": null,
+        "required": []
+      }
+    ]
+  },
+  {
+    "id": "dev-essay",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Преподаватель",
+        "text": "Напишите эссе к 19 октября."
+      }
+    ],
+    "facts": [
+      {
+        "section": "homework",
+        "label": "Эссе",
+        "pattern": "эссе",
+        "sources": [
+          "1"
+        ],
+        "deadline": "19",
+        "required": []
+      }
+    ]
+  },
+  {
+    "id": "dev-room",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Преподаватель",
+        "text": "Лекция пройдёт в аудитории 312."
+      }
+    ],
+    "facts": [
+      {
+        "section": "key_points",
+        "label": "Аудитория 312",
+        "pattern": "312",
+        "sources": [
+          "1"
+        ],
+        "deadline": null,
+        "required": []
+      }
+    ]
+  },
+  {
+    "id": "dev-move",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Преподаватель",
+        "text": "Сдача отчёта до четверга."
+      },
+      {
+        "id": "2",
+        "timestamp": "2026-10-14T09:02:00Z",
+        "author": "Преподаватель",
+        "text": "Переносим на субботу.",
+        "reply_to": "1"
+      }
+    ],
+    "facts": [
+      {
+        "section": "homework",
+        "label": "Отчёт",
+        "pattern": "отч[её]т",
+        "sources": [
+          "1",
+          "2"
+        ],
+        "deadline": "суббот",
+        "required": [
+          "2"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "dev-register",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Преподаватель",
+        "text": "На консультацию запишитесь до 18:00."
+      }
+    ],
+    "facts": [
+      {
+        "section": "deadlines",
+        "label": "Запись",
+        "pattern": "запис|консультац",
+        "sources": [
+          "1"
+        ],
+        "deadline": "18",
+        "required": []
+      }
+    ]
+  },
+  {
+    "id": "dev-rumor",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Студент",
+        "text": "Вроде завтра коллоквиум?"
+      }
+    ],
+    "facts": [
+      {
+        "section": "uncertainties",
+        "label": "Вопрос о коллоквиуме",
+        "pattern": "коллокв",
+        "sources": [
+          "1"
+        ],
+        "deadline": null,
+        "required": []
+      }
+    ]
+  },
+  {
+    "id": "dev-cancel",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Преподаватель",
+        "text": "Сделайте чертёж к среде."
+      },
+      {
+        "id": "2",
+        "timestamp": "2026-10-14T09:02:00Z",
+        "author": "Преподаватель",
+        "text": "Чертёж больше не нужен.",
+        "reply_to": "1"
+      }
+    ],
+    "facts": [
+      {
+        "section": "key_points",
+        "label": "Отмена чертежа",
+        "pattern": "черт[её]ж",
+        "sources": [
+          "1",
+          "2"
+        ],
+        "deadline": null,
+        "required": [
+          "2"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "dev-noise",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Студент",
+        "text": "Хорошего утра!"
+      }
+    ],
+    "facts": []
+  },
+  {
+    "id": "dev-empty",
+    "messages": [],
+    "facts": []
+  },
+  {
+    "id": "dev-unknown",
+    "messages": [
+      {
+        "id": "1",
+        "timestamp": "2026-10-14T09:01:00Z",
+        "author": "Преподаватель",
+        "text": "Загрузите конспект в LMS, срок сообщу."
+      }
+    ],
+    "facts": [
+      {
+        "section": "homework",
+        "label": "Конспект",
+        "pattern": "конспект",
+        "sources": [
+          "1"
+        ],
+        "deadline": null,
+        "required": []
+      }
+    ]
+  }
+]

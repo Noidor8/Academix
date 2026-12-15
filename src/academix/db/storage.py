@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from academix.db import generation_limits
 from academix.db import models
 from academix.db import normalize
 from academix.db import queries
@@ -47,6 +48,33 @@ def _messages_in_window(
     )).fetchall()
 
 
+def _with_reply_parents(
+    conn: sqlite3.Connection, rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attaches same-chat parents from the same SQLite snapshot."""
+    keys = list(dict.fromkeys(
+        (row["chat_id"], row["reply_to_message_id"])
+        for row in rows if row["reply_to_message_id"] is not None
+    ))
+    parents = {}
+    for offset in range(0, len(keys), 200):
+        batch = keys[offset:offset + 200]
+        placeholders = ", ".join("(?, ?)" for _ in batch)
+        parameters = [value for key in batch for value in key]
+        for parent in conn.execute(
+            f"WITH keys(chat_id, message_id) AS (VALUES {placeholders}) "
+            "SELECT messages.* FROM keys JOIN messages "
+            "USING (chat_id, message_id)",
+            parameters,
+        ):
+            parents[parent["chat_id"], parent["message_id"]] = dict(parent)
+    for row in rows:
+        key = (row["chat_id"], row["reply_to_message_id"])
+        if key in parents:
+            row["reply_parent"] = parents[key]
+    return rows
+
+
 class Storage:
     """Один файл SQLite; все обращения к базе проходят через этот класс."""
 
@@ -54,6 +82,9 @@ class Storage:
         self.path = Path(
             path or os.environ.get("ACADEMIX_DB", DEFAULT_DB_PATH))
         self.init_db()
+        self.generation_limits = generation_limits.GenerationLimits(
+            self._connect
+        )
         self.requests = requests.RequestStore(self._connect)
         self.summary_work = summary_work.SummaryWorkStore(self._connect)
 
@@ -64,8 +95,10 @@ class Storage:
             # executescript can commit an existing transaction before running.
             conn.executescript(
                 "BEGIN IMMEDIATE;\n" + SCHEMA + requests.SCHEMA
-                + summary_work.SCHEMA
+                + summary_work.SCHEMA + generation_limits.SCHEMA
             )
+            requests.upgrade_schema(conn)
+            summary_work.upgrade_schema(conn)
             columns = conn.execute("PRAGMA table_info(course_sources)")
             if not any(row["name"] == "receiver_id" for row in columns):
                 conn.execute(
@@ -175,6 +208,7 @@ class Storage:
         end_utc: str,
         *,
         limit_per_chat: int | None = None,
+        include_reply_parents: bool = False,
     ) -> list[dict[str, Any]]:
         """Reads messages in [start_utc, end_utc) from authorized chats.
 
@@ -210,14 +244,21 @@ class Storage:
             conn.execute("BEGIN")
             for chat_id in dict.fromkeys(chat_ids):
                 rows.extend(_messages_in_window(conn, chat_id, start, end, limit))
-        rows.sort(
-            key=lambda row: (row["utc_date"], row["message_id"], row["chat_id"]),
-            reverse=True,
-        )
-        return [{field: row[field] for field in models.FIELDS} for row in rows]
+            rows.sort(
+                key=lambda row: (
+                    row["utc_date"], row["message_id"], row["chat_id"]
+                ),
+                reverse=True,
+            )
+            messages = [{field: row[field] for field in models.FIELDS}
+                        for row in rows]
+            if include_reply_parents:
+                _with_reply_parents(conn, messages)
+            return messages
 
     def read_summary_input(
         self, chat_id: int, start: datetime, end: datetime, request_key: str,
+        *, limit: int = -1,
     ) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
         """Reads the revision and a cache hit or its message snapshot.
 
@@ -230,10 +271,10 @@ class Storage:
             cached = summary_work.read_cache(conn, chat_id, request_key, revision)
             if cached is not None:
                 return revision, [], cached
-            rows = _messages_in_window(conn, chat_id, start, end, -1)
-        return revision, [
-            {field: row[field] for field in models.FIELDS} for row in rows
-        ], None
+            rows = _messages_in_window(conn, chat_id, start, end, limit)
+            messages = [{field: row[field] for field in models.FIELDS}
+                        for row in rows]
+            return revision, _with_reply_parents(conn, messages), None
 
     def publish_summary(
         self, chat_id: int, request_key: str, revision: int,
@@ -348,12 +389,14 @@ def get_messages_in_window(
     end_utc: str,
     *,
     limit_per_chat: int | None = None,
+    include_reply_parents: bool = False,
 ) -> list[dict[str, Any]]:
     """Reads a UTC window for authorized chats from the configured DB."""
     if not chat_ids:
         return []
     return Storage().get_messages_in_window(
-        chat_ids, start_utc, end_utc, limit_per_chat=limit_per_chat
+        chat_ids, start_utc, end_utc, limit_per_chat=limit_per_chat,
+        include_reply_parents=include_reply_parents,
     )
 
 
