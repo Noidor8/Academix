@@ -311,7 +311,7 @@ def _collect(path, stop):
 
 
 def _delivery_mode() -> str:
-    mode = os.getenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "legacy")
+    mode = os.getenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "v1")
     if mode not in {"legacy", "v1"}:
         raise ValueError("Telegram delivery mode must be legacy or v1")
     return mode
@@ -325,6 +325,13 @@ async def run(bot, dispatcher):
     updates may replay; the inbox deduplicates them by update_id.
     """
     from aiogram import methods
+    from aiogram.client import default
+
+    def serialize_unknown(value: Any) -> None:
+        # Link preview options may contain aiogram's unset-value sentinel.
+        if isinstance(value, default.Default):
+            return None
+        raise TypeError("Unsupported Telegram update value")
 
     path = telegram_inbox.default_path()
     if _delivery_mode() == "v1":
@@ -357,7 +364,10 @@ async def run(bot, dispatcher):
             groups = []
             for update in result:
                 payload = update.model_dump(
-                    mode="json", by_alias=True, exclude_none=True
+                    mode="json",
+                    by_alias=True,
+                    exclude_none=True,
+                    fallback=serialize_unknown,
                 )
                 if telegram_inbox.is_group_update(payload):
                     groups.append(

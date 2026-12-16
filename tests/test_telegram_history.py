@@ -28,6 +28,13 @@ T2 = "2026-12-01T12:00:00Z"
 CHAT = {"id": -100123, "type": "supergroup", "title": "Zeta"}
 
 
+def test_delivery_mode_defaults_to_v1_and_allows_legacy(monkeypatch):
+    monkeypatch.delenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", raising=False)
+    assert receiver._delivery_mode() == "v1"
+    monkeypatch.setenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "legacy")
+    assert receiver._delivery_mode() == "legacy"
+
+
 def raw(
     seq, received=T0, *, status=None, effective=T0, title="Zeta", edited=False
 ):
@@ -383,10 +390,13 @@ def test_runtime_v1_delivers_metadata_and_publishes_snapshot(
                         "is_bot": True,
                         "first_name": "Bot",
                     }
+                    message = raw(8).payload
+                    message["message"]["link_preview_options"] = {
+                        "url": "https://example.com"
+                    }
                     return [
-                        types.Update.model_validate(
-                            payload, context={"bot": bot}
-                        )
+                        types.Update.model_validate(item, context={"bot": bot})
+                        for item in (payload, message)
                     ]
                 while True:
                     try:
@@ -398,17 +408,22 @@ def test_runtime_v1_delivers_metadata_and_publishes_snapshot(
                                 "SELECT body FROM snapshots ORDER BY seq DESC"
                             ).fetchall()
                         if (
-                            rows
+                            len(rows) == 2
                             and snapshots
                             and json.loads(snapshots[0][0])["pending_count"]
                             == 0
                         ):
-                            event = json.loads(rows[0][0])
+                            events = {
+                                event["telegram_update_id"]: event
+                                for event in (json.loads(row[0]) for row in rows)
+                            }
+                            event = events[7]
                             assert (
                                 event["source_patch"]["activity"]["active"]
                                 is True
                             )
                             assert event["messages"] == []
+                            assert events[8]["messages"][0]["text"] == "Homework"
                             delivered.set()
                             await asyncio.Event().wait()
                     except sqlite3.OperationalError:

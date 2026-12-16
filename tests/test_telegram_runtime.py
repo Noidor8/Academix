@@ -24,6 +24,12 @@ from academix.telegram import inbox, receiver, worker
 from tests import telegram_worker_helpers
 
 
+@pytest.fixture(autouse=True)
+def _legacy_delivery_mode(monkeypatch):
+    """Exercise the legacy collector and its save_messages adapters."""
+    monkeypatch.setenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "legacy")
+
+
 class OfflineTelegramSession(base.BaseSession):
     """Run the real aiogram middleware chain without network access."""
 

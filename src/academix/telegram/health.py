@@ -72,7 +72,7 @@ def main() -> int:
     parser.add_argument("--inbox", type=pathlib.Path)
     parser.add_argument(
         "--mode", choices=("legacy", "v1"),
-        default=os.getenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "legacy"),
+        default=os.getenv("ACADEMIX_TELEGRAM_DELIVERY_MODE", "v1"),
     )
     parser.add_argument(
         "--poll-stale-after", type=_positive_seconds, default=90
