@@ -1,0 +1,283 @@
+{
+  "code_sha256": {
+    "src/academix_agent/async_generation.py": "9ab221ddfc5ea89c3a825f05f301d4ccd73f1229a4def441854c78fc10ce4077",
+    "src/academix/bot/request_queue.py": "6360bda0ce42970a1d7ef8a9d4bacc12e0748a027b895b6bae34d8ad7a658077",
+    "experiments/queue_load.py": "452d0f6548ac258c8cd3a8c912738b3b422d8960cde963b150edd6c027122ea7"
+  },
+  "utc": "2026-12-15T19:36:31.225364+00:00",
+  "base_commit": "76fcd47e66ca3e9635463898f5a28e411a697699",
+  "worker_count": 2,
+  "simulated": true,
+  "queue_limits": {
+    "rpm": 300
+  },
+  "measurements": [
+    {
+      "scenario": "distinct",
+      "users": 1,
+      "ready": 1,
+      "error": 0,
+      "llm_calls": 1,
+      "wait_seconds": {
+        "median": 0.011,
+        "p95": 0.011
+      },
+      "total_seconds": {
+        "median": 0.0843,
+        "p95": 0.0843
+      },
+      "min_llm_call_gap_seconds": null,
+      "retry_panels": 0,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        1
+      ],
+      "status_counts": {
+        "ready": 1
+      },
+      "result": null
+    },
+    {
+      "scenario": "distinct",
+      "users": 5,
+      "ready": 5,
+      "error": 0,
+      "llm_calls": 5,
+      "wait_seconds": {
+        "median": 0.1218,
+        "p95": 0.5072
+      },
+      "total_seconds": {
+        "median": 0.5036,
+        "p95": 0.8921
+      },
+      "min_llm_call_gap_seconds": 0.2003,
+      "retry_panels": 0,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "status_counts": {
+        "ready": 5
+      },
+      "result": null
+    },
+    {
+      "scenario": "distinct",
+      "users": 20,
+      "ready": 20,
+      "error": 0,
+      "llm_calls": 20,
+      "wait_seconds": {
+        "median": 1.7048,
+        "p95": 3.3536
+      },
+      "total_seconds": {
+        "median": 2.0873,
+        "p95": 3.7468
+      },
+      "min_llm_call_gap_seconds": 0.1994,
+      "retry_panels": 0,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "status_counts": {
+        "ready": 20
+      },
+      "result": null
+    },
+    {
+      "scenario": "shared",
+      "users": 20,
+      "ready": 20,
+      "error": 0,
+      "llm_calls": 1,
+      "wait_seconds": {
+        "median": 0.6307,
+        "p95": 1.0811
+      },
+      "total_seconds": {
+        "median": 0.7144,
+        "p95": 1.1769
+      },
+      "min_llm_call_gap_seconds": null,
+      "retry_panels": 0,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "status_counts": {
+        "ready": 20
+      },
+      "result": null
+    },
+    {
+      "scenario": "429",
+      "users": 1,
+      "ready": 1,
+      "error": 0,
+      "llm_calls": 2,
+      "wait_seconds": {
+        "median": 0.0093,
+        "p95": 0.0093
+      },
+      "total_seconds": {
+        "median": 3.1601,
+        "p95": 3.1601
+      },
+      "min_llm_call_gap_seconds": 3.0785,
+      "retry_panels": 1,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        2
+      ],
+      "status_counts": {
+        "ready": 1
+      },
+      "result": null
+    },
+    {
+      "scenario": "503",
+      "users": 1,
+      "ready": 1,
+      "error": 0,
+      "llm_calls": 2,
+      "wait_seconds": {
+        "median": 0.0104,
+        "p95": 0.0104
+      },
+      "total_seconds": {
+        "median": 2.1561,
+        "p95": 2.1561
+      },
+      "min_llm_call_gap_seconds": 2.073,
+      "retry_panels": 1,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        2
+      ],
+      "status_counts": {
+        "ready": 1
+      },
+      "result": null
+    },
+    {
+      "scenario": "timeout",
+      "users": 1,
+      "ready": 1,
+      "error": 0,
+      "llm_calls": 2,
+      "wait_seconds": {
+        "median": 0.01,
+        "p95": 0.01
+      },
+      "total_seconds": {
+        "median": 2.3692,
+        "p95": 2.3692
+      },
+      "min_llm_call_gap_seconds": 2.2743,
+      "retry_panels": 1,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        2
+      ],
+      "status_counts": {
+        "ready": 1
+      },
+      "result": null
+    },
+    {
+      "scenario": "db-outage",
+      "users": 1,
+      "ready": 1,
+      "error": 0,
+      "llm_calls": 1,
+      "wait_seconds": {
+        "median": 0.0135,
+        "p95": 0.0135
+      },
+      "total_seconds": {
+        "median": 0.0845,
+        "p95": 0.0845
+      },
+      "min_llm_call_gap_seconds": null,
+      "retry_panels": 0,
+      "db_claim_failures": 1,
+      "attempt_counts": [
+        1
+      ],
+      "status_counts": {
+        "ready": 1
+      },
+      "result": null
+    },
+    {
+      "scenario": "restart",
+      "users": 1,
+      "ready": 1,
+      "error": 0,
+      "llm_calls": 1,
+      "wait_seconds": {
+        "median": 0.1404,
+        "p95": 0.1404
+      },
+      "total_seconds": {
+        "median": 0.2096,
+        "p95": 0.2096
+      },
+      "min_llm_call_gap_seconds": null,
+      "retry_panels": 0,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        2
+      ],
+      "status_counts": {
+        "ready": 1
+      },
+      "result": null
+    }
+  ]
+}

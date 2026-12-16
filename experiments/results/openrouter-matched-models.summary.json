@@ -1,0 +1,56 @@
+[
+  {
+    "model": "liquid/lfm-3-1.7b:free",
+    "context": "replies",
+    "examples": 12,
+    "calls": 12,
+    "valid": 1,
+    "status_counts": {
+      "invalid_response": 5,
+      "ok": 1,
+      "rate_limit": 6
+    },
+    "median_seconds": 8.174249999999999,
+    "p95_seconds": 24.0503,
+    "known_cost_usd": 0,
+    "calls_with_reported_cost": 6,
+    "facts_found": 2,
+    "facts_expected": 16,
+    "items_predicted": 2,
+    "deadline_right": 1,
+    "deadline_expected": 11,
+    "deadline_checked": 1,
+    "source_items": 2,
+    "sources_correct": 2,
+    "homework_found": 1,
+    "homework_expected": 10,
+    "homework_predicted": 1,
+    "unmatched_items": 0
+  },
+  {
+    "model": "meta/muse-ember-1.1:free",
+    "context": "replies",
+    "examples": 12,
+    "calls": 12,
+    "valid": 12,
+    "status_counts": {
+      "ok": 12
+    },
+    "median_seconds": 5.4948,
+    "p95_seconds": 9.9313,
+    "known_cost_usd": 0,
+    "calls_with_reported_cost": 12,
+    "facts_found": 16,
+    "facts_expected": 16,
+    "items_predicted": 16,
+    "deadline_right": 10,
+    "deadline_expected": 11,
+    "deadline_checked": 11,
+    "source_items": 16,
+    "sources_correct": 16,
+    "homework_found": 10,
+    "homework_expected": 10,
+    "homework_predicted": 10,
+    "unmatched_items": 0
+  }
+]

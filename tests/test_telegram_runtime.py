@@ -76,7 +76,7 @@ def test_application_entry_closes_session_after_runtime_finishes(
         monkeypatch.setenv("TEST_COLLECTOR_RETURNS", "0")
         monkeypatch.delenv("TEST_COLLECTOR_WAIT_FOR_POLL", raising=False)
     monkeypatch.setattr(
-        bot_entry,
+        bot_entry.config,
         "load_config",
         lambda: {
             "token": "123456:TEST_TOKEN",
@@ -101,15 +101,17 @@ def test_application_entry_closes_session_after_runtime_finishes(
 
         session = TelegramSession()
 
+        real_dispatcher = aiogram.Dispatcher
+
         def dispatcher_factory(**kwargs):
-            dispatcher = aiogram.Dispatcher(**kwargs)
+            dispatcher = real_dispatcher(**kwargs)
             dispatchers.append(dispatcher)
             return dispatcher
 
         monkeypatch.setattr(
-            bot_entry, "AiohttpSession", lambda **kwargs: session
+            bot_entry.aiogram_aiohttp, "AiohttpSession", lambda **kwargs: session
         )
-        monkeypatch.setattr(bot_entry, "Dispatcher", dispatcher_factory)
+        monkeypatch.setattr(bot_entry.aiogram, "Dispatcher", dispatcher_factory)
         application = asyncio.create_task(bot_entry.main())
         try:
             if collector_fails:

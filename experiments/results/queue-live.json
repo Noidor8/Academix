@@ -1,0 +1,39 @@
+{
+  "utc": "2026-12-15T19:27:35.867749+00:00",
+  "base_commit": "76fcd47e66ca3e9635463898f5a28e411a697699",
+  "worker_count": 2,
+  "simulated": false,
+  "queue_limits": {
+    "rpm": 10
+  },
+  "measurements": [
+    {
+      "scenario": "openrouter",
+      "users": 1,
+      "ready": 0,
+      "error": 1,
+      "llm_calls": null,
+      "wait_seconds": {
+        "median": 0.0104,
+        "p95": 0.0104
+      },
+      "total_seconds": {
+        "median": 14.5635,
+        "p95": 14.5635
+      },
+      "min_llm_call_gap_seconds": null,
+      "retry_panels": 0,
+      "db_claim_failures": 0,
+      "attempt_counts": [
+        1
+      ],
+      "status_counts": {
+        "failed": 1
+      },
+      "result": [
+        "🎓 Синтетический курс\n📅 14.10.2026\n\nОтвет пришёл в неожиданном формате. Попробуйте получить сводку ещё раз.\n\nИстория курса\n• Неизвестно, с какого времени доступна история.\n• Свежесть истории неизвестна."
+      ],
+      "model": "nvidia/nemotron-3.5-super-vl:free"
+    }
+  ]
+}

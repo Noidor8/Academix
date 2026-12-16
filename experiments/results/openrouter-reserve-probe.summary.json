@@ -1,0 +1,80 @@
+[
+  {
+    "model": "recursive/flint-v1.1:free",
+    "context": "replies",
+    "examples": 2,
+    "calls": 2,
+    "valid": 0,
+    "status_counts": {
+      "timeout": 2
+    },
+    "median_seconds": 30.568550000000002,
+    "p95_seconds": 30.5699,
+    "known_cost_usd": null,
+    "calls_with_reported_cost": 0,
+    "facts_found": 0,
+    "facts_expected": 2,
+    "items_predicted": 0,
+    "deadline_right": 0,
+    "deadline_expected": 2,
+    "deadline_checked": 0,
+    "source_items": 0,
+    "sources_correct": 0,
+    "homework_found": 0,
+    "homework_expected": 2,
+    "homework_predicted": 0,
+    "unmatched_items": 0
+  },
+  {
+    "model": "z-ai/glm-5.3:free",
+    "context": "flat",
+    "examples": 2,
+    "calls": 2,
+    "valid": 0,
+    "status_counts": {
+      "rate_limit": 2
+    },
+    "median_seconds": 1.385,
+    "p95_seconds": 1.8032,
+    "known_cost_usd": null,
+    "calls_with_reported_cost": 0,
+    "facts_found": 0,
+    "facts_expected": 2,
+    "items_predicted": 0,
+    "deadline_right": 0,
+    "deadline_expected": 2,
+    "deadline_checked": 0,
+    "source_items": 0,
+    "sources_correct": 0,
+    "homework_found": 0,
+    "homework_expected": 2,
+    "homework_predicted": 0,
+    "unmatched_items": 0
+  },
+  {
+    "model": "z-ai/glm-5.3:free",
+    "context": "replies",
+    "examples": 2,
+    "calls": 2,
+    "valid": 0,
+    "status_counts": {
+      "rate_limit": 2
+    },
+    "median_seconds": 0.8584,
+    "p95_seconds": 1.0676,
+    "known_cost_usd": null,
+    "calls_with_reported_cost": 0,
+    "facts_found": 0,
+    "facts_expected": 2,
+    "items_predicted": 0,
+    "deadline_right": 0,
+    "deadline_expected": 2,
+    "deadline_checked": 0,
+    "source_items": 0,
+    "sources_correct": 0,
+    "homework_found": 0,
+    "homework_expected": 2,
+    "homework_predicted": 0,
+    "unmatched_items": 0
+  }
+]
