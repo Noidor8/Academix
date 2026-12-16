@@ -23,21 +23,34 @@ class GenerationConfig:
     calls_per_minute: int = 10
     failure_threshold: int = 3
     cooldown: int = 30
+    backup_delay: int = 12
 
     @classmethod
     def from_env(cls) -> "GenerationConfig":
         """Reads positive integer settings, leaving unset values at defaults."""
+        additional_keys = os.getenv("OPENROUTER_ADDITIONAL_API_KEYS", "")
+        parallel = bool(additional_keys.strip())
+        rpm = _integer("RPM", cls.calls_per_minute)
+        if parallel and rpm < 2:
+            raise ValueError("Parallel generation requires at least 2 RPM")
         return cls(
             workers=_integer("WORKERS", cls.workers),
             capacity=_integer("CAPACITY", cls.capacity),
-            queue_seconds=_integer("QUEUE_SECONDS", cls.queue_seconds),
-            attempt_seconds=_integer("ATTEMPT_SECONDS", cls.attempt_seconds),
-            max_attempts=_integer("MAX_ATTEMPTS", cls.max_attempts),
-            calls_per_minute=_integer("RPM", cls.calls_per_minute),
+            queue_seconds=_integer(
+                "QUEUE_SECONDS", 10 if parallel else cls.queue_seconds,
+            ),
+            attempt_seconds=_integer(
+                "ATTEMPT_SECONDS", 25 if parallel else cls.attempt_seconds,
+            ),
+            max_attempts=_integer(
+                "MAX_ATTEMPTS", 1 if parallel else cls.max_attempts,
+            ),
+            calls_per_minute=rpm,
             failure_threshold=_integer(
                 "FAILURE_THRESHOLD", cls.failure_threshold
             ),
             cooldown=_integer("COOLDOWN_SECONDS", cls.cooldown),
+            backup_delay=_integer("BACKUP_DELAY_SECONDS", cls.backup_delay),
         )
 
     @property

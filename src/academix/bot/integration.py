@@ -130,6 +130,20 @@ def _configured_clients() -> tuple[agent.OpenRouterClient, ...]:
     primary = agent.OpenRouterClient(
         api_key=api_key.strip(), model=model.strip(), timeout=45,
     )
+    additional = os.getenv("OPENROUTER_ADDITIONAL_API_KEYS", "").strip()
+    if additional:
+        extra_keys = [key.strip() for key in additional.split(",")]
+        keys = [primary.api_key, *extra_keys]
+        if len(keys) != 4 or len(set(keys)) != 4 or not all(keys):
+            raise agent.AgentError(
+                "Parallel generation requires four distinct keys",
+                code="configuration",
+            )
+        models = (model, model, fallback or model, fallback or model)
+        return tuple(
+            agent.OpenRouterClient(api_key=key, model=name, timeout=45)
+            for key, name in zip(keys, models)
+        )
     if not fallback or fallback == model:
         return (primary,)
     return (

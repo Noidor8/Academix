@@ -42,8 +42,10 @@ class GenerationLimits:
     ) -> None:
         self._connect = connect
 
-    def acquire(self, *, interval: float, probe_lease: float) -> Permit:
-        """Reserves one call start, allowing one probe after a pause."""
+    def acquire(
+        self, *, interval: float, probe_lease: float, calls: int = 1,
+    ) -> Permit:
+        """Reserves capacity for calls starting together, or a single probe."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now = time.time()
@@ -61,7 +63,8 @@ class GenerationLimits:
                 """UPDATE summary_provider_limit
                 SET next_call_at = ?, probe_token = ?, probe_until = ?
                 WHERE id = 1""",
-                (now + interval, token, now + probe_lease if token else 0),
+                (now + interval * (1 if token else calls), token,
+                 now + probe_lease if token else 0),
             )
             return Permit(probe_token=token)
 

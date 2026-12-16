@@ -71,7 +71,7 @@ class Generation:
     def __init__(
         self, session: aiohttp.ClientSession, store: storage.Storage,
         *, calls_per_minute: int, failure_threshold: int, cooldown: float,
-        attempt_seconds: float,
+        attempt_seconds: float, backup_delay: float = 12,
     ) -> None:
         self._session = session
         self._store = store
@@ -79,6 +79,7 @@ class Generation:
         self._failure_threshold = failure_threshold
         self._cooldown = cooldown
         self._attempt_seconds = attempt_seconds
+        self._backup_delay = backup_delay
 
     async def summarize(
         self, request: agent.SummaryRequest,
@@ -183,6 +184,8 @@ class Generation:
         self, request_id: str, clients: Sequence[agent.OpenRouterClient],
         prompt: str, context: agent.PreparedContext,
     ) -> tuple[agent.SummaryResult, bool]:
+        if len(clients) == 4:
+            return await self._race_pairs(request_id, clients, prompt, context)
         for index, client in enumerate(clients):
             try:
                 result = await self._call(request_id, client, prompt, context)
@@ -196,13 +199,60 @@ class Generation:
                     raise
         raise AssertionError("Expected at least one configured model")
 
+    async def _race_pairs(
+        self, request_id: str, clients: Sequence[agent.OpenRouterClient],
+        prompt: str, context: agent.PreparedContext,
+    ) -> tuple[agent.SummaryResult, bool]:
+        permit = await self._acquire(clients[0], calls=2)
+        first = asyncio.create_task(
+            self._race_pair(
+                request_id, clients[:2], prompt, context, permit=permit,
+            )
+        )
+        tasks = [first]
+        try:
+            done, _ = await asyncio.wait((first,), timeout=self._backup_delay)
+            if done and first.exception() is None:
+                return first.result()
+            tasks.append(asyncio.create_task(
+                self._race_pair(request_id, clients[2:], prompt, context)
+            ))
+            return await _first_valid(tasks)
+        finally:
+            await _cancel_calls(tasks)
+
+    async def _race_pair(
+        self, request_id: str, clients: Sequence[agent.OpenRouterClient],
+        prompt: str, context: agent.PreparedContext,
+        *, permit: generation_limits.Permit | None = None,
+    ) -> tuple[agent.SummaryResult, bool]:
+        if permit is None:
+            permit = await self._acquire(clients[0], calls=len(clients))
+        # The existing breaker permits only one call during recovery.
+        active = clients[:1] if permit.probe_token else clients
+
+        async def validate(
+            client: agent.OpenRouterClient,
+        ) -> tuple[agent.SummaryResult, bool]:
+            result = await self._call(
+                request_id, client, prompt, context, permit=permit,
+            )
+            return result, client.response_model == client.model
+
+        tasks = [asyncio.create_task(validate(client)) for client in active]
+        try:
+            return await _first_valid(tasks)
+        finally:
+            await _cancel_calls(tasks)
+
     async def _acquire(
-        self, client: agent.OpenRouterClient,
+        self, client: agent.OpenRouterClient, *, calls: int = 1,
     ) -> generation_limits.Permit:
         while True:
             permit = await asyncio.to_thread(
                 self._store.generation_limits.acquire,
                 interval=self._interval, probe_lease=client.timeout + 5,
+                calls=calls,
             )
             if permit.pause_code:
                 raise agent.AgentError(
@@ -216,8 +266,10 @@ class Generation:
     async def _call(
         self, request_id: str, client: agent.OpenRouterClient,
         prompt: str, context: agent.PreparedContext,
+        *, permit: generation_limits.Permit | None = None,
     ) -> agent.SummaryResult:
-        permit = await self._acquire(client)
+        if permit is None:
+            permit = await self._acquire(client)
         started = time.monotonic()
         provider_code = None
         retry_after = None
@@ -247,3 +299,30 @@ class Generation:
                     failure_threshold=self._failure_threshold,
                     cooldown=self._cooldown,
                 )
+
+
+_Result = tuple[agent.SummaryResult, bool]
+
+
+async def _first_valid(tasks: Sequence[asyncio.Task[_Result]]) -> _Result:
+    errors: list[agent.AgentError] = []
+    for completion in asyncio.as_completed(tasks):
+        try:
+            return await completion
+        except agent.AgentError as error:
+            errors.append(error)
+    raise max(errors, key=_error_priority)
+
+
+def _error_priority(error: agent.AgentError) -> tuple[bool, float, bool]:
+    return (
+        error.retry_after is not None, error.retry_after or 0,
+        error.code in agent.TEMPORARY_ERRORS,
+    )
+
+
+async def _cancel_calls(tasks: Sequence[asyncio.Task[_Result]]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)

@@ -12,6 +12,7 @@ from unittest import mock
 import pytest
 
 from academix.bot import course_aliases
+from academix.bot import generation_config
 from academix.bot import handlers
 from academix.bot import integration
 from academix.bot import request_queue
@@ -285,3 +286,107 @@ def test_fallback_is_rate_limited_and_only_validated_output_is_cached(
 
     asyncio.run(run())
     assert seen == [_MODEL, "reserve-test:free"]
+
+
+@pytest.mark.parametrize("mode", ["fast", "slow", "invalid", "rate_limit"])
+def test_parallel_provider_pairs(tmp_path, monkeypatch, mode) -> None:
+    store = storage.Storage(tmp_path / "main.db")
+    clients = tuple(
+        agent.OpenRouterClient(f"fixture-{index}", _MODEL)
+        for index in range(4)
+    )
+    starts = set()
+    cancelled = set()
+
+    async def run() -> None:
+        first_ready = asyncio.Event()
+        backup_ready = asyncio.Event()
+
+        async def respond(session, client, prompt, user_prompt):
+            index = clients.index(client)
+            starts.add(index)
+            if {0, 1} <= starts:
+                first_ready.set()
+            if {2, 3} <= starts:
+                backup_ready.set()
+            await first_ready.wait()
+            client.response_model = client.model
+            if index < 2 and mode == "rate_limit":
+                raise agent.AgentError(
+                    "Simulated quota response", code="rate_limit",
+                    retry_after=3,
+                )
+            if index < 2 and mode == "invalid":
+                return _result("999")
+            if index == 0 and mode == "fast":
+                return _result()
+            if index == 2:
+                await backup_ready.wait()
+                return _result()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.add(index)
+
+        monkeypatch.setattr(async_generation, "complete", respond)
+        generation = async_generation.Generation(
+            mock.Mock(), store, calls_per_minute=60000, failure_threshold=3,
+            cooldown=10, attempt_seconds=15,
+            backup_delay=0.05 if mode == "slow" else 10,
+        )
+        request = agent.SummaryRequest(str(_CHAT_ID), _START, _END)
+        context = agent.prepare_context(
+            request, [agent.Message("2", _START, "Fixture", "Задание")],
+        )
+        assert context is not None
+        async with asyncio.timeout(3):
+            if mode == "rate_limit":
+                with pytest.raises(agent.AgentError) as caught:
+                    await generation._generate(
+                        "test", clients, "prompt", context,
+                    )
+                assert caught.value.code == "rate_limit"
+                assert caught.value.retry_after > 0
+            else:
+                result, cacheable = await generation._generate(
+                    "test", clients, "prompt", context,
+                )
+                assert result.homework[0].source_message_ids == ["2"]
+                assert cacheable
+
+    asyncio.run(run())
+    if mode == "fast":
+        assert starts == {0, 1}
+        assert cancelled == {1}
+    elif mode == "rate_limit":
+        assert starts == {0, 1}
+    elif mode == "invalid":
+        assert starts == {0, 1, 2, 3}
+        assert cancelled == {3}
+    else:
+        assert starts == {0, 1, 2, 3}
+        assert cancelled == {0, 1, 3}
+
+
+def test_parallel_settings_require_four_distinct_keys(monkeypatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-0")
+    monkeypatch.setenv("OPENROUTER_MODEL", "primary:free")
+    monkeypatch.setenv("OPENROUTER_FALLBACK_MODEL", "backup:free")
+    monkeypatch.setenv(
+        "OPENROUTER_ADDITIONAL_API_KEYS", "fixture-1,fixture-2,fixture-3",
+    )
+    for name in ("QUEUE_SECONDS", "ATTEMPT_SECONDS", "MAX_ATTEMPTS"):
+        monkeypatch.delenv(f"ACADEMIX_SUMMARY_{name}", raising=False)
+    clients = integration._configured_clients()
+    assert [client.model for client in clients] == [
+        "primary:free", "primary:free", "backup:free", "backup:free",
+    ]
+    limits = generation_config.GenerationConfig.from_env()
+    assert limits.lifetime == 35 and limits.max_attempts == 1
+
+    monkeypatch.setenv(
+        "OPENROUTER_ADDITIONAL_API_KEYS", "fixture-0,fixture-2,fixture-3",
+    )
+    with pytest.raises(agent.AgentError) as caught:
+        integration._configured_clients()
+    assert caught.value.code == "configuration"

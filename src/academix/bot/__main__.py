@@ -46,6 +46,7 @@ async def main() -> None:
                 failure_threshold=limits.failure_threshold,
                 cooldown=limits.cooldown,
                 attempt_seconds=limits.attempt_seconds,
+                backup_delay=limits.backup_delay,
             )
             generate = functools.partial(
                 handlers.generate_summary, zone=bot_config["timezone"]
