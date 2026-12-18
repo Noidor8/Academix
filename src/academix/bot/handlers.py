@@ -107,9 +107,7 @@ async def generate_summary(
             db.UserPreferences(authorized, kind),
         )
 
-    chunks = []
-    completed = 0
-    for chat_id in selected:
+    async def render(chat_id: int) -> tuple[list[list[int | str | None]], bool]:
         decision = decisions.get(chat_id)
         code = "access_changed"
         if decision is not None and decision.allowed:
@@ -123,9 +121,7 @@ async def generate_summary(
                             chat_id, titles[chat_id], period, request_data,
                             start, end, zone,
                         )
-                        chunks.extend(parts)
-                        completed += code is None
-                        continue
+                        return parts, code is None
             except TimeoutError:
                 integration.request_retry()
                 code = "timeout"
@@ -134,7 +130,27 @@ async def generate_summary(
             and decision.reason == "membership_check_failed"
         ):
             code = "access_check_failed"
-        chunks.append([None, error_text(code), code])
+        return [[None, error_text(code), code]], False
+
+    slots = asyncio.Semaphore(2)
+
+    async def render_bounded(
+        chat_id: int,
+    ) -> tuple[list[list[int | str | None]], bool]:
+        async with slots:
+            return await render(chat_id)
+
+    # A cached course frees its slot immediately; delivery keeps selection order.
+    async with asyncio.TaskGroup() as tasks:
+        results = [
+            tasks.create_task(render_bounded(chat_id)) for chat_id in selected
+        ]
+    chunks = []
+    completed = 0
+    for task in results:
+        parts, success = task.result()
+        chunks.extend(parts)
+        completed += success
     if not completed:
         return "failed", chunks
     return ("ready" if completed == len(selected) else "partial"), chunks

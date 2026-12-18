@@ -112,7 +112,7 @@ def test_course_selection_checks_access_and_saves_preferences(monkeypatch, tmp_p
             assert not saved
             await press("Получить сводку")
             assert await queue.process_next(bot, handlers.generate_summary)
-            assert calls == ["-1001", "-1002"]
+            assert sorted(calls) == ["-1001", "-1002"]
             assert saved[42] == db.UserPreferences((-1001, -1002), "assignments")
             assert "Упражнение" in sent[-1].text
             assert "Лишний раздел" not in sent[-1].text
@@ -128,7 +128,7 @@ def test_course_selection_checks_access_and_saves_preferences(monkeypatch, tmp_p
             await press("Получить сводку")
             assert await queue.process_next(bot, handlers.generate_summary)
             assert "Доступ" in sent[-1].text
-            assert calls == ["-1001", "-1002"]
+            assert sorted(calls) == ["-1001", "-1002"]
             # Recovery uses the confirmed settings and checks membership again.
             denied.remove(-1001)
             await press("Выбрать курсы")
@@ -164,6 +164,53 @@ def test_calendar_period_includes_last_day():
     week = extract_period("Последние 7 дней", zone, now=datetime(2026, 10, 16, 15, tzinfo=zone))
     assert week["period_start"] == "2026-10-10T00:00:00+03:00"
     assert week["period_end"] == chosen["period_end"]
+
+
+def test_each_course_gets_its_own_attempt_budget(monkeypatch, tmp_path):
+    from academix.bot import generation_config
+
+    async def scenario():
+        monkeypatch.setattr(db, "list_chats", lambda: [
+            {"chat_id": -1001, "chat_title": "A", "active": True},
+            {"chat_id": -1002, "chat_title": "B", "active": True},
+            {"chat_id": -1003, "chat_title": "C", "active": True},
+        ])
+        monkeypatch.setattr(db, "save_user_preferences", lambda *_: None)
+        monkeypatch.setattr(
+            handlers.AsyncTelegramAccessChecker, "check",
+            AsyncMock(return_value=AccessDecision(True, "member")),
+        )
+        seen = []
+        both_started = asyncio.Event()
+
+        async def render(chat_id, *args):
+            seen.append(chat_id)
+            if chat_id == -1001:
+                return [[chat_id, "cached"]], None
+            if chat_id == -1003:
+                both_started.set()
+            await both_started.wait()
+            return [[chat_id, "summary"]], None
+
+        monkeypatch.setattr(handlers, "_render_course", render)
+        config = generation_config.GenerationConfig(
+            attempt_seconds=0.25, queue_seconds=2, max_attempts=1,
+        )
+        queue = RequestQueue(tmp_path / "queue.db", config)
+        await queue.initialize()
+        queue.generation = object()
+        bot = AsyncMock()
+        data = {
+            "selected": [-1001, -1002, -1003], "summary_type": "full",
+            "period_start": "2026-10-14T00:00:00+00:00",
+            "period_end": "2026-10-15T00:00:00+00:00", "user_request": "",
+        }
+        assert await queue.submit(bot, "two-courses", 1, 1, 1, data)
+        assert await queue.process_next(bot, handlers.generate_summary)
+        assert seen == [-1001, -1002, -1003]
+        assert queue._store.get_status("two-courses", 1) == "ready"
+
+    asyncio.run(scenario())
 
 
 def test_queue_cancels_waiting_work_while_another_request_is_running(tmp_path):

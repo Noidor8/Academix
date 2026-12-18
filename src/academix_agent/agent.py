@@ -133,6 +133,7 @@ class OpenRouterClient:
         model: str,
         base_url: str = "https://openrouter.ai/api/v1",
         timeout: float = 60,
+        reasoning_effort: str = "",
     ) -> None:
         if not api_key.strip():
             raise AgentError("OPENROUTER_API_KEY is not configured", code="configuration")
@@ -144,7 +145,9 @@ class OpenRouterClient:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.reasoning_effort = reasoning_effort
         self.response_model: str | None = None
+        self.finish_reason: str | None = None
         self.usage: dict[str, Any] | None = None
 
     @classmethod
@@ -159,16 +162,20 @@ class OpenRouterClient:
 
     def generation_options(self) -> dict[str, Any]:
         """Returns the options that affect the generated summary."""
-        return {
+        options = {
             "model": self.model,
             "temperature": 0.2,
             "max_tokens": 4096,
             "provider": {"require_parameters": True},
             "response_format": {"type": "json_object"},
         }
+        if self.reasoning_effort:
+            options["reasoning"] = {"effort": self.reasoning_effort}
+        return options
 
     def complete(self, *, system_prompt: str, user_prompt: str) -> str:
         self.response_model = None
+        self.finish_reason = None
         self.usage = None
         payload = self.request_payload(system_prompt, user_prompt)
         request = Request(
@@ -232,6 +239,8 @@ class OpenRouterClient:
             finish_reason = choice["finish_reason"]
         except (KeyError, IndexError, TypeError) as error:
             raise AgentError("OpenRouter response has an unexpected shape", code="invalid_response") from error
+        if isinstance(finish_reason, str):
+            self.finish_reason = finish_reason
         if finish_reason != "stop":
             raise AgentError("OpenRouter did not return a complete answer", code="invalid_response")
         if not isinstance(content, str) or not content.strip():

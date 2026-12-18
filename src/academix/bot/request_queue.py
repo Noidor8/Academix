@@ -80,9 +80,13 @@ class RequestQueue:
         """Accepts a request and publishes its cancel button after commit."""
         async with self.publish_lock:
             now = time.time()
+            course_count = max(1, len(set(payload.get("selected", []))))
             outcome = await asyncio.to_thread(
                 self._store.submit, request_id, user_id, chat_id, panel_id,
-                payload, deadline_at=now + self.config.lifetime,
+                payload, deadline_at=now + self.config.queue_seconds + (
+                    self.config.max_attempts * course_count *
+                    (self.config.attempt_seconds + 15)
+                ),
                 queue_deadline_at=now + self.config.queue_seconds,
                 capacity=self.config.capacity,
             )
@@ -155,6 +159,7 @@ class RequestQueue:
                 row = await asyncio.to_thread(
                     self._store.claim,
                     lease_seconds=self.config.attempt_seconds + 15,
+                    per_course=True,
                 )
         if row is not None:
             await self._generate(bot, generate, row)
@@ -177,12 +182,12 @@ class RequestQueue:
                 _error_chunk("interrupted"),
             )
             return
-        deadline = min(
-            row["claimed_at"] + self.config.attempt_seconds, row["lease_until"]
-        )
+        deadline = row["lease_until"]
         attempt = None
         if self.generation is not None:
-            attempt = integration.Attempt(self.generation, deadline)
+            attempt = integration.Attempt(
+                self.generation, deadline, course_seconds=self.config.attempt_seconds,
+            )
         try:
             async with asyncio.timeout(max(0.0, deadline - time.time())):
                 await self._show_status(bot, row)

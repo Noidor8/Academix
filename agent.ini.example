@@ -2,3 +2,4 @@
 api_key=replace_with_your_openrouter_api_key
 model=z-ai/glm-5.3:free
 fallback_model=nvidia/nemotron-3.5-super-vl:free
+fallback_reasoning_effort=low

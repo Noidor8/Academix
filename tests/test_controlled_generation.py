@@ -166,6 +166,57 @@ def test_provider_codes_and_retry_after() -> None:
     assert agent.provider_error(413, {}, None).code == "context_too_large"
 
 
+def test_parallel_limit_is_shared_and_model_failures_are_isolated(
+    tmp_path, monkeypatch,
+) -> None:
+    store = storage.Storage(tmp_path / "main.db")
+    first = store.generation_limits
+    second = storage.Storage(store.path).generation_limits
+    clock = [100.0]
+    monkeypatch.setattr(
+        generation_limits, "time", types.SimpleNamespace(time=lambda: clock[0]),
+    )
+    assert not first.acquire_parallel(model="primary", calls_per_minute=2).delay
+    assert not second.acquire_parallel(model="backup", calls_per_minute=2).delay
+    assert first.acquire_parallel(model="backup", calls_per_minute=2).delay == 60
+    for _ in range(2):
+        first.record_parallel(
+            model="primary", error_code="timeout", failure_threshold=2,
+            cooldown=90,
+        )
+    clock[0] += 60
+    assert second.acquire_parallel(
+        model="primary", calls_per_minute=2,
+    ).pause_code == "timeout"
+    assert not second.acquire_parallel(model="backup", calls_per_minute=2).delay
+    clock[0] += 30
+    assert not first.acquire_parallel(model="primary", calls_per_minute=2).delay
+
+
+def test_parallel_retry_after_only_pauses_that_key(tmp_path, monkeypatch):
+    store = storage.Storage(tmp_path / "main.db")
+    limits = store.generation_limits
+    clock = [100.0]
+    monkeypatch.setattr(
+        generation_limits, "time", types.SimpleNamespace(time=lambda: clock[0]),
+    )
+    limits.record_parallel(
+        model="primary", error_code="rate_limit", failure_threshold=3,
+        cooldown=30, key_id="first", retry_after=90,
+    )
+    paused = limits.acquire_parallel(
+        model="backup", calls_per_minute=10, key_id="first",
+    )
+    assert paused.pause_code == "rate_limit" and paused.delay == 90
+    assert not limits.acquire_parallel(
+        model="primary", calls_per_minute=10, key_id="second",
+    ).delay
+    clock[0] += 90
+    assert not limits.acquire_parallel(
+        model="primary", calls_per_minute=10, key_id="first",
+    ).delay
+
+
 def test_aliases_only_match_the_authorized_catalog() -> None:
     names, request = course_aliases.parse("Курсы: линал, физика\nвчера")
     assert request == "вчера"
@@ -288,7 +339,9 @@ def test_fallback_is_rate_limited_and_only_validated_output_is_cached(
     assert seen == [_MODEL, "reserve-test:free"]
 
 
-@pytest.mark.parametrize("mode", ["fast", "slow", "invalid", "rate_limit"])
+@pytest.mark.parametrize(
+    "mode", ["fast", "slow", "invalid", "rate_limit", "backup_wins"],
+)
 def test_parallel_provider_pairs(tmp_path, monkeypatch, mode) -> None:
     store = storage.Storage(tmp_path / "main.db")
     clients = tuple(
@@ -320,6 +373,14 @@ def test_parallel_provider_pairs(tmp_path, monkeypatch, mode) -> None:
                 return _result("999")
             if index == 0 and mode == "fast":
                 return _result()
+            if index == 0 and mode == "backup_wins":
+                try:
+                    await backup_ready.wait()
+                    await asyncio.sleep(0.1)
+                    return _result()
+                finally:
+                    if asyncio.current_task().cancelling():
+                        cancelled.add(index)
             if index == 2:
                 await backup_ready.wait()
                 return _result()
@@ -332,7 +393,7 @@ def test_parallel_provider_pairs(tmp_path, monkeypatch, mode) -> None:
         generation = async_generation.Generation(
             mock.Mock(), store, calls_per_minute=60000, failure_threshold=3,
             cooldown=10, attempt_seconds=15,
-            backup_delay=0.05 if mode == "slow" else 10,
+            backup_delay=0.05 if mode in {"slow", "backup_wins"} else 10,
         )
         request = agent.SummaryRequest(str(_CHAT_ID), _START, _END)
         context = agent.prepare_context(
@@ -340,26 +401,18 @@ def test_parallel_provider_pairs(tmp_path, monkeypatch, mode) -> None:
         )
         assert context is not None
         async with asyncio.timeout(3):
-            if mode == "rate_limit":
-                with pytest.raises(agent.AgentError) as caught:
-                    await generation._generate(
-                        "test", clients, "prompt", context,
-                    )
-                assert caught.value.code == "rate_limit"
-                assert caught.value.retry_after > 0
-            else:
-                result, cacheable = await generation._generate(
-                    "test", clients, "prompt", context,
-                )
-                assert result.homework[0].source_message_ids == ["2"]
-                assert cacheable
+            result, cacheable = await generation._generate(
+                "test", clients, "prompt", context,
+            )
+            assert result.homework[0].source_message_ids == ["2"]
+            assert cacheable
 
     asyncio.run(run())
     if mode == "fast":
         assert starts == {0, 1}
         assert cancelled == {1}
     elif mode == "rate_limit":
-        assert starts == {0, 1}
+        assert starts == {0, 1, 2, 3}
     elif mode == "invalid":
         assert starts == {0, 1, 2, 3}
         assert cancelled == {3}
@@ -372,6 +425,7 @@ def test_parallel_settings_require_four_distinct_keys(monkeypatch) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-0")
     monkeypatch.setenv("OPENROUTER_MODEL", "primary:free")
     monkeypatch.setenv("OPENROUTER_FALLBACK_MODEL", "backup:free")
+    monkeypatch.setenv("OPENROUTER_FALLBACK_REASONING_EFFORT", "low")
     monkeypatch.setenv(
         "OPENROUTER_ADDITIONAL_API_KEYS", "fixture-1,fixture-2,fixture-3",
     )
@@ -381,8 +435,11 @@ def test_parallel_settings_require_four_distinct_keys(monkeypatch) -> None:
     assert [client.model for client in clients] == [
         "primary:free", "primary:free", "backup:free", "backup:free",
     ]
+    assert [client.generation_options().get("reasoning") for client in clients] == [
+        None, None, {"effort": "low"}, {"effort": "low"},
+    ]
     limits = generation_config.GenerationConfig.from_env()
-    assert limits.lifetime == 35 and limits.max_attempts == 1
+    assert limits.lifetime == 90 and limits.max_attempts == 1
 
     monkeypatch.setenv(
         "OPENROUTER_ADDITIONAL_API_KEYS", "fixture-0,fixture-2,fixture-3",

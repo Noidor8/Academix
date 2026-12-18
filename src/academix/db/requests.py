@@ -268,7 +268,7 @@ class RequestStore:
             (_TIMEOUT_RESULT, now, now),
         )
 
-    def claim(self, *, lease_seconds: float) -> RequestRow | None:
+    def claim(self, *, lease_seconds: float, per_course: bool = False) -> RequestRow | None:
         """Claims the oldest eligible request with decoded input parameters."""
         _validate_lease(lease_seconds)
         with self._write() as (conn, now):
@@ -276,7 +276,9 @@ class RequestStore:
             row = conn.execute(
                 """UPDATE summary_requests
                 SET status = 'running', claimed_at = ?, claim_token = ?,
-                    lease_until = min(deadline_at, ?),
+                    lease_until = min(deadline_at, ? + ? * CASE
+                        WHEN ? AND json_valid(payload) AND json_type(payload, '$.selected') = 'array'
+                        THEN max(1, json_array_length(payload, '$.selected')) ELSE 1 END),
                     queue_deadline_at = NULL,
                     attempt_count = attempt_count + 1
                 WHERE rowid = (
@@ -289,7 +291,7 @@ class RequestStore:
                     status, payload, claimed_at,
                     claim_token, lease_until, attempt_count, next_attempt_at,
                     deadline_at""",
-                (now, uuid.uuid4().hex, now + lease_seconds, now, now),
+                (now, uuid.uuid4().hex, now, lease_seconds, per_course, now, now),
             ).fetchone()
             if row is None:
                 return None

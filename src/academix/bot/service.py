@@ -16,11 +16,14 @@ SummaryError = errors.SummaryError
 
 
 async def create_summary(
-    request: dict[str, Any], *, timeout: float = 60,
+    request: dict[str, Any], *, timeout: float | None = None,
 ) -> dict[str, Any]:
     """Returns the validated result for one authorized course."""
     validated = validation.validate_request(request)
     validated["summary_type"] = request.get("summary_type", "full")
+    if timeout is None:
+        remaining = integration.remaining_time()
+        timeout = 60 if remaining is None else remaining
     try:
         async with asyncio.timeout(timeout):
             result = await integration.call_agent(validated)

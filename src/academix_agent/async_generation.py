@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Sequence
 import datetime
+import hashlib
 import json
 import logging
 import sqlite3
@@ -30,6 +31,7 @@ async def complete(
 ) -> str:
     """Consumes a bounded HTTP response and cancels I/O with its caller."""
     client.response_model = None
+    client.finish_reason = None
     client.usage = None
     try:
         async with session.post(
@@ -71,15 +73,18 @@ class Generation:
     def __init__(
         self, session: aiohttp.ClientSession, store: storage.Storage,
         *, calls_per_minute: int, failure_threshold: int, cooldown: float,
-        attempt_seconds: float, backup_delay: float = 12,
+        attempt_seconds: float, backup_delay: float = 4,
+        max_concurrent_calls: int = 8,
     ) -> None:
         self._session = session
         self._store = store
         self._interval = 60.0 / calls_per_minute
+        self._calls_per_minute = calls_per_minute
         self._failure_threshold = failure_threshold
         self._cooldown = cooldown
         self._attempt_seconds = attempt_seconds
         self._backup_delay = backup_delay
+        self._parallel_slots = asyncio.Semaphore(max_concurrent_calls)
 
     async def summarize(
         self, request: agent.SummaryRequest,
@@ -203,23 +208,80 @@ class Generation:
         self, request_id: str, clients: Sequence[agent.OpenRouterClient],
         prompt: str, context: agent.PreparedContext,
     ) -> tuple[agent.SummaryResult, bool]:
-        permit = await self._acquire(clients[0], calls=2)
-        first = asyncio.create_task(
-            self._race_pair(
-                request_id, clients[:2], prompt, context, permit=permit,
-            )
-        )
-        tasks = [first]
+        rate_limited = asyncio.Event()
+
+        async def call(client: agent.OpenRouterClient) -> _Result:
+            try:
+                result = await self._parallel_call(
+                    request_id, client, prompt, context,
+                )
+                return result, client.response_model == client.model
+            except agent.AgentError as error:
+                if error.code == "rate_limit":
+                    rate_limited.set()
+                raise
+
+        primary = [asyncio.create_task(call(client)) for client in clients[:2]]
+        first = asyncio.create_task(_first_valid(primary))
+        trigger = asyncio.create_task(rate_limited.wait())
+        tasks = [first, trigger]
         try:
-            done, _ = await asyncio.wait((first,), timeout=self._backup_delay)
-            if done and first.exception() is None:
+            done, _ = await asyncio.wait(
+                (first, trigger), timeout=self._backup_delay,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if first in done and first.exception() is None:
                 return first.result()
-            tasks.append(asyncio.create_task(
-                self._race_pair(request_id, clients[2:], prompt, context)
-            ))
-            return await _first_valid(tasks)
+            backup_calls = [asyncio.create_task(call(client)) for client in clients[2:]]
+            backup = asyncio.create_task(_first_valid(backup_calls))
+            tasks.extend([*primary, *backup_calls, backup])
+            return await _first_valid([first, backup])
         finally:
-            await _cancel_calls(tasks)
+            await _cancel_calls([*tasks, *primary])
+
+    async def _parallel_call(
+        self, request_id: str, client: agent.OpenRouterClient,
+        prompt: str, context: agent.PreparedContext,
+    ) -> agent.SummaryResult:
+        """Reserves shared capacity and tracks health for this model only."""
+        key_id = hashlib.sha256(client.api_key.encode()).hexdigest()
+        async with self._parallel_slots:
+            while True:
+                permit = await asyncio.to_thread(
+                    self._store.generation_limits.acquire_parallel,
+                    model=client.model, calls_per_minute=self._calls_per_minute,
+                    key_id=key_id,
+                )
+                if permit.pause_code:
+                    raise agent.AgentError(
+                        "Model is temporarily paused", code=permit.pause_code,
+                        retry_after=permit.delay,
+                    )
+                if not permit.delay:
+                    break
+                await asyncio.sleep(permit.delay)
+            try:
+                result = await self._call(
+                    request_id, client, prompt, context,
+                    permit=permit, record_limit=False,
+                )
+            except agent.AgentError as error:
+                if error.code in agent.TEMPORARY_ERRORS | _FALLBACK_ERRORS:
+                    await asyncio.to_thread(
+                        self._store.generation_limits.record_parallel,
+                        model=client.model, error_code=error.code,
+                        failure_threshold=self._failure_threshold,
+                        cooldown=self._cooldown, key_id=key_id,
+                        retry_after=error.retry_after,
+                    )
+                raise
+            await asyncio.to_thread(
+                self._store.generation_limits.record_parallel,
+                model=client.model, error_code=None,
+                failure_threshold=self._failure_threshold,
+                cooldown=self._cooldown,
+            )
+            return result
 
     async def _race_pair(
         self, request_id: str, clients: Sequence[agent.OpenRouterClient],
@@ -267,6 +329,7 @@ class Generation:
         self, request_id: str, client: agent.OpenRouterClient,
         prompt: str, context: agent.PreparedContext,
         *, permit: generation_limits.Permit | None = None,
+        record_limit: bool = True,
     ) -> agent.SummaryResult:
         if permit is None:
             permit = await self._acquire(client)
@@ -287,12 +350,15 @@ class Generation:
                 provider_code, retry_after = code, error.retry_after
             raise
         finally:
+            usage = client.usage if isinstance(client.usage, dict) else {}
             logger.info(
-                "summary request_id=%s model=%s latency_ms=%.0f code=%s",
+                "summary request_id=%s model=%s latency_ms=%.0f code=%s "
+                "prompt_tokens=%s completion_tokens=%s finish_reason=%s",
                 request_id, client.model, (time.monotonic() - started) * 1000,
-                code,
+                code, usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                client.finish_reason,
             )
-            if code != "cancelled":
+            if record_limit and code != "cancelled":
                 await asyncio.to_thread(
                     self._store.generation_limits.record, permit,
                     error_code=provider_code, retry_after=retry_after,

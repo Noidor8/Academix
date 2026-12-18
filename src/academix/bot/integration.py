@@ -38,6 +38,7 @@ class Attempt:
 
     generation: async_generation.Generation
     deadline: float
+    course_seconds: float = 60
     retry_at: float | None = None
     shared_pending: bool = False
 
@@ -68,7 +69,7 @@ def remaining_time() -> float | None:
     attempt = _ATTEMPT.get()
     if attempt is None:
         return None
-    return max(0.0, attempt.deadline - time.time() - 0.5)
+    return max(0.0, min(attempt.course_seconds, attempt.deadline - time.time() - 0.5))
 
 
 def wait_for_shared_work() -> None:
@@ -121,6 +122,11 @@ def _configured_clients() -> tuple[agent.OpenRouterClient, ...]:
         "openrouter", "fallback_model", fallback=""
     )
     fallback = fallback.strip()
+    fallback_effort = os.getenv(
+        "OPENROUTER_FALLBACK_REASONING_EFFORT", settings.get(
+            "openrouter", "fallback_reasoning_effort", fallback="",
+        ),
+    ).strip()
     model = model.strip()
     if fallback and not fallback.endswith(":free"):
         raise agent.AgentError(
@@ -128,7 +134,7 @@ def _configured_clients() -> tuple[agent.OpenRouterClient, ...]:
             code="configuration",
         )
     primary = agent.OpenRouterClient(
-        api_key=api_key.strip(), model=model.strip(), timeout=45,
+        api_key=api_key.strip(), model=model.strip(), timeout=75,
     )
     additional = os.getenv("OPENROUTER_ADDITIONAL_API_KEYS", "").strip()
     if additional:
@@ -141,15 +147,21 @@ def _configured_clients() -> tuple[agent.OpenRouterClient, ...]:
             )
         models = (model, model, fallback or model, fallback or model)
         return tuple(
-            agent.OpenRouterClient(api_key=key, model=name, timeout=45)
-            for key, name in zip(keys, models)
+            agent.OpenRouterClient(
+                api_key=key, model=name, timeout=75,
+                reasoning_effort=(
+                    fallback_effort if index >= 2 and fallback else ""
+                ),
+            )
+            for index, (key, name) in enumerate(zip(keys, models))
         )
     if not fallback or fallback == model:
         return (primary,)
     return (
         primary,
         agent.OpenRouterClient(
-            api_key=api_key.strip(), model=fallback.strip(), timeout=45,
+            api_key=api_key.strip(), model=fallback.strip(), timeout=75,
+            reasoning_effort=fallback_effort,
         ),
     )
 
